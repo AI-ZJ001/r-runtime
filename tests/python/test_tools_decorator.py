@@ -18,6 +18,12 @@ async def double(value: int) -> int:
     return value * 2
 
 
+@tool()
+def empty_parentheses(value: int) -> int:
+    """Use empty decorator parentheses."""
+    return value
+
+
 @tool(name="custom", import_roots=("/custom",), sandbox=SandboxPolicy(timeout_ms=50),
       parallel_safe=True)
 def original() -> None:
@@ -41,6 +47,12 @@ class ToolDecoratorTests(unittest.TestCase):
             self.assertEqual(spec.import_roots, (str(Path(__file__).resolve().parent),))
             self.assertFalse(spec.parallel_safe)
             self.assertEqual(spec.sandbox, SandboxPolicy())
+
+    def test_empty_parentheses_decorator(self):
+        self.assertIsInstance(empty_parentheses, PythonTool)
+        self.assertEqual(empty_parentheses.name, "empty_parentheses")
+        self.assertEqual(empty_parentheses.description, "Use empty decorator parentheses.")
+        self.assertEqual(empty_parentheses.import_roots, greet.import_roots)
 
     def test_schema_and_summary(self):
         self.assertEqual(greet.description, "Greet someone.")

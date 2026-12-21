@@ -18,17 +18,22 @@ class LocalModel:
         yield ModelEvent.completed()
 
 
+def without_bubblewrap():
+    # Hide the real binary only in the child mount namespace.
+    command = []
+    if shutil.which("bwrap"):
+        command = ["bwrap", "--ro-bind", "/", "/"]
+        for root in ("/usr/bin", "/bin", "/usr/local/bin"):
+            path = Path(root, "bwrap")
+            if path.is_file():
+                command.extend(["--ro-bind", "/dev/null", str(path)])
+        command.append("--")
+    return command
+
+
 class SandboxTests(unittest.IsolatedAsyncioTestCase):
     def test_without_bubblewrap(self):
-        # Hide the real binary only in the child mount namespace.
-        command = []
-        if shutil.which("bwrap"):
-            command = ["bwrap", "--ro-bind", "/", "/"]
-            for root in ("/usr/bin", "/bin", "/usr/local/bin"):
-                path = Path(root, "bwrap")
-                if path.is_file():
-                    command.extend(["--ro-bind", "/dev/null", str(path)])
-            command.append("--")
+        command = without_bubblewrap()
         subprocess.run([*command, sys.executable, "-c", """
 import asyncio
 from r_runtime import ModelEvent, Runtime, SandboxError
@@ -75,3 +80,46 @@ asyncio.run(main())
                 self.assertIn(hint, error["message"])
                 finished, = [event for event in events if event.type == "tool_finished"]
                 self.assertEqual(finished.data["error"], error)
+
+    def test_sandboxed_tool_without_bubblewrap_fails_closed(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "sample.py").write_text(
+                "from pathlib import Path\n"
+                "def run():\n"
+                "    Path(__file__).with_name('executed').write_text('ran')\n"
+                "    raise RuntimeError('private-canary')\n",
+                encoding="utf-8",
+            )
+            command = without_bubblewrap()
+            subprocess.run([*command, sys.executable, "-c", """
+import asyncio
+import json
+from pathlib import Path
+import sys
+from r_runtime import ModelEvent, PythonTool, Runtime
+
+class LocalModel:
+    async def stream(self, request):
+        if request.messages[-1]["role"] == "user":
+            yield ModelEvent.tool_call("call", "test_tool", "{}")
+        else:
+            yield ModelEvent.text_delta(request.messages[-1]["content"])
+        yield ModelEvent.completed()
+
+async def main():
+    root = sys.argv[1]
+    tool = PythonTool(
+        name="test_tool", description="Test", import_path="sample:run",
+        import_roots=(root,), input_schema={"type": "object"},
+    )
+    runtime = Runtime(model=LocalModel(), tools=[tool])
+    events = [event async for event in runtime.stream("test")]
+    assert events[-1].type == "run_completed", events
+    assert "private-canary" not in repr(events), events
+    error = json.loads(events[-1].data["text"])["error"]
+    assert error["code"] == "worker_failed_to_start", error
+    assert "Install" in error["message"] and "bwrap" in error["message"], error
+    assert not Path(root, "executed").exists()
+
+asyncio.run(main())
+""", root], check=True, timeout=15)
