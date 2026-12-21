@@ -13,3 +13,4 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 jsonschema = "0.33"
+tracing.workspace = true

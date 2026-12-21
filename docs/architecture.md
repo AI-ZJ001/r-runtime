@@ -66,6 +66,18 @@ channel. Check `event.type` and `event.data`. The sequence begins with
 A stalled consumer can delay the run. Dropping the native iterator signals
 cancellation. Applications should handle errors explicitly before releasing it.
 
+`model_finished` carries the turn number, end-to-end `duration_ms`, and
+`usage` when the provider reports token counts. `tool_finished` carries
+end-to-end `duration_ms` for that call. Existing event fields are unchanged.
+
+To write Rust tracing spans to stderr, set `R_RUNTIME_TRACE=1` before creating
+the runtime. The default filter is `info`. Set `RUST_LOG` to override it, for
+example `RUST_LOG=debug` to include bubblewrap spawn and round-trip timings.
+The subscriber is initialized once and silently leaves an existing embedder
+subscriber in place. Text, prompts, tool arguments and results are not span
+fields. Event timings and token usage are available whether tracing is enabled
+or not.
+
 ## Public Python API
 
 The frozen type set is `r_runtime.__all__`.

@@ -1,14 +1,17 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::StreamExt;
 use r_runtime_model::{
     Message, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelStream, Role, ToolCall,
 };
+use r_runtime_protocol::ModelTokenUsage;
 use r_runtime_protocol::{RunResult, RuntimeConfig, RuntimeEvent};
 use r_runtime_tools::{ToolError, ToolExecutor, ToolScheduler};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -54,7 +57,11 @@ impl<E: ToolExecutor> AgentRuntime<E> {
         cancellation: CancellationToken,
         events: mpsc::Sender<RuntimeEvent>,
     ) -> Result<RunResult, RuntimeError> {
-        let result = self.run_inner(prompt, cancellation, events.clone()).await;
+        let run_span = tracing::info_span!("agent_run", run_id = tracing::field::Empty);
+        let result = self
+            .run_inner(prompt, cancellation, events.clone())
+            .instrument(run_span)
+            .await;
         if let Err(error) = &result {
             let _ = events
                 .send(RuntimeEvent::RunFailed {
@@ -72,6 +79,7 @@ impl<E: ToolExecutor> AgentRuntime<E> {
         events: mpsc::Sender<RuntimeEvent>,
     ) -> Result<RunResult, RuntimeError> {
         let run_id = Uuid::new_v4().to_string();
+        tracing::Span::current().record("run_id", run_id.as_str());
         let system_prompt = self.config.system_prompt.as_deref();
         if prompt.len() > 1024 * 1024 || system_prompt.is_some_and(|s| s.len() > 1024 * 1024) {
             return Err(
@@ -113,11 +121,16 @@ impl<E: ToolExecutor> AgentRuntime<E> {
                 return Err(RuntimeError::Cancelled);
             }
             emit(&events, RuntimeEvent::ModelStarted { turn }).await?;
+            let turn_started = Instant::now();
+            let model_span = tracing::info_span!("model_turn", turn);
             trim_history(&mut request.messages, budget);
-            let mut stream = tokio::select! {
+            let model_result = tokio::select! {
                 _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
-                result = self.start_turn(&mut request) => result?,
+                result = async {
+                    self.start_turn(&mut request).instrument(model_span).await
+                } => result,
             };
+            let mut stream = model_result?;
 
             // Evicted assistant text still contributes to the run's final answer.
             let mut conversation_bytes = final_text.len()
@@ -131,6 +144,7 @@ impl<E: ToolExecutor> AgentRuntime<E> {
             let mut turn_text = String::new();
             let mut tool_calls = Vec::<ToolCall>::new();
             let mut completed = false;
+            let mut usage = None;
             while let Some(event) = tokio::select! {
                 _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
                 item = stream.next() => item,
@@ -150,7 +164,10 @@ impl<E: ToolExecutor> AgentRuntime<E> {
                     ModelEvent::ToolCall(call) => {
                         tool_calls.push(call);
                     }
-                    ModelEvent::Completed { .. } => {
+                    ModelEvent::Completed {
+                        usage: reported, ..
+                    } => {
+                        usage = reported;
                         completed = true;
                     }
                 }
@@ -158,6 +175,19 @@ impl<E: ToolExecutor> AgentRuntime<E> {
             if !completed {
                 return Err(RuntimeError::IncompleteModelStream);
             }
+            emit(
+                &events,
+                RuntimeEvent::ModelFinished {
+                    turn,
+                    duration_ms: turn_started.elapsed().as_millis() as u64,
+                    usage: usage.map(|u| ModelTokenUsage {
+                        prompt_tokens: u.prompt_tokens,
+                        completion_tokens: u.completion_tokens,
+                        total_tokens: u.total_tokens,
+                    }),
+                },
+            )
+            .await?;
             final_text.push_str(&turn_text);
 
             if tool_calls.is_empty() {
@@ -196,9 +226,9 @@ impl<E: ToolExecutor> AgentRuntime<E> {
             }
             let results = tokio::select! {
                 _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
-                results = self.scheduler.execute_batch(tool_calls, cancellation.child_token()) => results?,
+                results = self.scheduler.execute_batch_timed(tool_calls, cancellation.child_token()) => results?,
             };
-            for (call, result) in results {
+            for (call, result, duration_ms) in results {
                 let content = match result {
                     Ok(value) => {
                         serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned())
@@ -226,6 +256,7 @@ impl<E: ToolExecutor> AgentRuntime<E> {
                     RuntimeEvent::ToolFinished {
                         tool_call_id: call.id,
                         name: call.name,
+                        duration_ms,
                     },
                 )
                 .await?;
@@ -333,6 +364,7 @@ mod tests {
     #[async_trait]
     impl ModelProvider for QueueProvider {
         async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             self.requests.lock().unwrap().push(request);
             let events = self
                 .turns
@@ -354,6 +386,7 @@ mod tests {
             call: ToolCall,
             _cancellation: CancellationToken,
         ) -> Result<Value, ToolError> {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             Ok(json!({"text": format!("content at {}", call.name)}))
         }
     }
@@ -380,7 +413,11 @@ mod tests {
     fn completed() -> ModelEvent {
         ModelEvent::Completed {
             finish_reason: None,
-            usage: None,
+            usage: Some(r_runtime_model::TokenUsage {
+                prompt_tokens: 11,
+                completion_tokens: 7,
+                total_tokens: 18,
+            }),
         }
     }
 
@@ -541,5 +578,25 @@ mod tests {
             events.last(),
             Some(RuntimeEvent::RunCompleted { .. })
         ));
+        let finished_turns = events
+            .iter()
+            .filter_map(|event| match event {
+                RuntimeEvent::ModelFinished {
+                    duration_ms, usage, ..
+                } => Some((*duration_ms, usage)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(finished_turns.len(), 2);
+        assert!(finished_turns.iter().all(|(duration, _)| *duration > 0));
+        assert_eq!(finished_turns[1].1.as_ref().unwrap().total_tokens, 18);
+        let finished_tool = events
+            .iter()
+            .find_map(|event| match event {
+                RuntimeEvent::ToolFinished { duration_ms, .. } => Some(*duration_ms),
+                _ => None,
+            })
+            .unwrap();
+        assert!(finished_tool >= 10);
     }
 }

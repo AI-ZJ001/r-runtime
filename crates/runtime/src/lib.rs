@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use pyo3::{
     exceptions::{PyRuntimeError, PyStopAsyncIteration, PyValueError},
@@ -11,6 +12,22 @@ use r_runtime_sandbox::{SandboxConfig, SandboxedPythonExecutor};
 use r_runtime_tools::{ToolRegistry, ToolScheduler};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
+
+fn init_tracing() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    if std::env::var_os("R_RUNTIME_TRACE").is_some() {
+        INIT.get_or_init(|| {
+            let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+                .with_writer(std::io::stderr)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
+    }
+}
 
 mod python_provider;
 
@@ -33,6 +50,7 @@ impl PyNativeRuntime {
         model_adapter: Option<Py<PyAny>>,
         provider: &str,
     ) -> PyResult<Self> {
+        init_tracing();
         let config: RuntimeConfig = serde_json::from_str(config_json)
             .map_err(|err| PyValueError::new_err(format!("invalid Runtime config: {err}")))?;
         validate_config(&config).map_err(PyValueError::new_err)?;

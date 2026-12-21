@@ -102,6 +102,7 @@ impl SandboxedPythonExecutor {
     }
 
     #[cfg(target_os = "linux")]
+    #[tracing::instrument(skip(self, tool, call, cancellation), fields(tool = %tool.name, tool_call_id = %call.id, network = ?tool.sandbox.network))]
     async fn execute_linux(
         &self,
         tool: PythonToolSpec,
@@ -232,12 +233,17 @@ impl SandboxedPythonExecutor {
             });
         }
 
+        let spawn_started = std::time::Instant::now();
         let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|_| SandboxError::Setup("could not start bubblewrap".into()))?;
+        tracing::debug!(
+            duration_ms = spawn_started.elapsed().as_millis() as u64,
+            "bwrap spawned"
+        );
         drop(filter_file);
         drop(bind_files);
         let mut stdin = child
@@ -267,6 +273,10 @@ impl SandboxedPythonExecutor {
             }
             status = child.wait() => status.map_err(|_| SandboxError::Worker("failed waiting for worker".into()))?,
         };
+        tracing::debug!(
+            duration_ms = spawn_started.elapsed().as_millis() as u64,
+            "sandbox worker round trip finished"
+        );
         let (stdout_bytes, stdout_overflow) = stdout_task
             .await
             .map_err(|_| SandboxError::Worker("failed reading worker output".into()))?;
@@ -303,6 +313,7 @@ impl SandboxedPythonExecutor {
 
 #[async_trait]
 impl ToolExecutor for SandboxedPythonExecutor {
+    #[tracing::instrument(skip(self, tool, call, cancellation), fields(tool = %tool.name, tool_call_id = %call.id, network = ?tool.sandbox.network))]
     async fn execute(
         &self,
         tool: PythonToolSpec,
@@ -1046,7 +1057,7 @@ def read_text(path):
         };
         let (results, (pids, delay)) = timeout(Duration::from_secs(10), async {
             tokio::join!(
-                scheduler.execute_batch(calls, CancellationToken::new()),
+                scheduler.execute_batch_timed(calls, CancellationToken::new()),
                 observe
             )
         })
@@ -1055,9 +1066,10 @@ def read_text(path):
         let elapsed = start.elapsed();
         let results = results.unwrap();
         assert_eq!(results.len(), 3);
-        for (i, (call, result)) in results.into_iter().enumerate() {
+        for (i, (call, result, elapsed_ms)) in results.into_iter().enumerate() {
             assert_eq!(call.id, i.to_string());
             assert_eq!(result.unwrap(), call.id);
+            assert!(elapsed_ms > 0);
         }
         for pid in pids {
             assert!(
