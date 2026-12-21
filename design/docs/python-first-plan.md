@@ -3,7 +3,7 @@
 - 版本：v1.0
 - 日期：2026-12-21
 - 负责：架构（Claude）、实现（Codex）、测试（CodeBuddy）
-- 状态：P0 已完成，P1 已实现并通过本地验证，P2 起待实现
+- 状态：P0 已完成，P1 已实现并通过独立验收，P2 起待实现
 
 ## 1. 背景与目标
 
@@ -169,9 +169,9 @@ Rust 内核（语言中立 crate）
 | P0.1 | 已完成 | 待提交 | 文档审查 | 本文件 |
 | P0.2 | 已完成 | 待提交 | 架构图文件审查 | `design/pic/python-first-architecture.excalidraw` |
 | P0.3 | 待验证 | - | `cargo test --workspace`；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` | CodeBuddy |
-| P1.1 | 已验证 | `ff8b2ea8fb85f847ee72b90d94470998477bb881` | `PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 34 通过；`source .venv/bin/activate && maturin develop --locked` 成功；`.venv/bin/python -m unittest discover -s tests/integration -p test_from_function.py -v` 2 通过（真实 bwrap） | Codex 实现并本地验证 / CodeBuddy 独立验收 |
-| P1.2 | 已验证 | `fd944c7fcd97471ffe49a1317e776ee93e8c93ab` | `cargo test --workspace` 44 通过、1 忽略（性能测试）；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 35 通过；`source .venv/bin/activate && maturin develop --locked && python -m unittest discover -s tests/integration -v` 10 通过（含隐藏 bwrap）；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 成功，4 条既有警告 | Codex 实现并本地验证 / CodeBuddy 独立验收 |
-| P1.3 | 已验证 | `8f000b7d21b6270350a5883b5a67480ae64db2ab` | `cargo test --workspace` 44 通过、1 忽略（性能测试）；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 成功，4 条既有警告；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 35 通过；`source .venv/bin/activate && maturin build --locked` 成功，`cp311-abi3` 同一 wheel 在 CPython 3.11.18、3.14.4 安装及真实沙箱 smoke 成功，各 10 项集成测试通过（命令如下） | Codex 实现并本地验证 / CodeBuddy 独立验收 |
+| P1.1 | 已验证 | `ff8b2ea8fb85f847ee72b90d94470998477bb881`；独立验收测试 `f717fc8f763c3146cf072355444ee465c0a6730f` | `PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 34 通过；`source .venv/bin/activate && maturin develop --locked` 成功；`.venv/bin/python -m unittest discover -s tests/integration -p test_from_function.py -v` 2 通过（真实 bwrap）；独立验收：Python 单测 36 通过（含补充 `@tool()`），集成测试 11 通过（含真实 bwrap 下 `@tool` 异步执行） | Codex 实现并本地验证 / CodeBuddy 独立验收 |
+| P1.2 | 已验证 | `fd944c7fcd97471ffe49a1317e776ee93e8c93ab`；独立验收测试 `f717fc8f763c3146cf072355444ee465c0a6730f` | `cargo test --workspace` 44 通过、1 忽略（性能测试）；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 35 通过；`source .venv/bin/activate && maturin develop --locked && python -m unittest discover -s tests/integration -v` 10 通过（含隐藏 bwrap）；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 成功，4 条既有警告；独立验收：Rust 44 通过/1 忽略、集成 11 通过，新增隐藏 bwrap 下带沙箱工具 run 的 fail-closed 用例（`worker_failed_to_start`、含安装提示、不执行宿主代码、无私有异常文本） | Codex 实现并本地验证 / CodeBuddy 独立验收 |
+| P1.3 | 已验证 | `8f000b7d21b6270350a5883b5a67480ae64db2ab` | `cargo test --workspace` 44 通过、1 忽略（性能测试）；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 成功，4 条既有警告；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 35 通过；`source .venv/bin/activate && maturin build --locked` 成功，`cp311-abi3` 同一 wheel 在 CPython 3.11.18、3.14.4 安装及真实沙箱 smoke 成功，各 10 项集成测试通过（命令如下）；独立验收：重新 `maturin build --locked` 生成 `cp311-abi3` wheel，干净 CPython 3.11.18/3.14.4 安装后 model-only 构造、`test_layout.py` smoke 与 10 项集成测试均通过 | Codex 实现并本地验证 / CodeBuddy 独立验收 |
 | P2.1 | 未开始 | - | - | - |
 | P2.2 | 未开始 | - | - | - |
 | P2.3 | 未开始 | - | - | - |
@@ -183,6 +183,8 @@ Rust 内核（语言中立 crate）
 | P5.2 | 未开始 | - | - | - |
 
 P1.3 本地安装验证使用 `manylinux_2_39_x86_64` wheel。CI 的 `manylinux_2_28` 构建另行验证。
+
+独立验收记录（CodeBuddy，2026-12-21）：验证提交 `f717fc8f763c3146cf072355444ee465c0a6730f`（仅测试改动）补充 `@tool()` 与隐藏 bwrap 下带沙箱工具运行的 fail-closed 集成用例；`design/docs/python-first-plan.md` 台账更新见后续 `P1.verify:` 提交。验收命令：`cargo test --workspace`（44 通过、1 忽略）、`cargo fmt --all -- --check`、`cargo clippy --workspace`（4 条既有警告）、`PYTHONPATH=python python3 -m unittest discover -s tests/python -v`（36 通过）、`.venv/bin/python -m unittest discover -s tests/integration -v`（11 通过）、干净 CPython 3.11.18/3.14.4 venv 安装 `maturin build --locked` 生成的 `cp311-abi3-manylinux_2_39_x86_64` wheel 后执行 model-only 构造、`python -I tests/integration/test_layout.py` 与集成测试（各 11 通过）。未发现 P1 实现缺陷或需求偏差。
 
 ```bash
 source .venv/bin/activate && maturin build --locked
