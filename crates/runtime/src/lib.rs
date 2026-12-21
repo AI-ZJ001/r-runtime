@@ -125,6 +125,9 @@ fn validate_config(config: &RuntimeConfig) -> Result<(), String> {
     {
         return Err("temperature must be finite and between 0 and 2".into());
     }
+    if config.max_context_tokens == 0 {
+        return Err("max_context_tokens must be greater than zero".into());
+    }
     if config.max_tokens == Some(0) {
         return Err("max_tokens must be greater than zero".into());
     }

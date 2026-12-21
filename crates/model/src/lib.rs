@@ -32,6 +32,40 @@ pub enum ModelError {
     Protocol(String),
 }
 
+impl ModelError {
+    pub fn is_context_limit(&self) -> bool {
+        match self {
+            Self::Http {
+                status: 400 | 413 | 422,
+                message,
+            }
+            | Self::Protocol(message)
+            | Self::Transport(message) => Self::looks_like_context_limit(message),
+            _ => false,
+        }
+    }
+
+    pub fn looks_like_context_limit(message: &str) -> bool {
+        let message = message.to_ascii_lowercase().replace(['_', '-'], " ");
+        if message.contains("rate limit") || message.contains("per minute") {
+            return false;
+        }
+        [
+            "context length",
+            "exceeds the context",
+            "context window",
+            "context limit",
+            "prompt too long",
+            "prompt is too long",
+            "too many tokens",
+            "token limit",
+            "maximum number of tokens",
+        ]
+        .iter()
+        .any(|pattern| message.contains(pattern))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -340,6 +374,14 @@ fn apply_completion_data(
 ) -> ModelResult<Vec<ModelEvent>> {
     let parsed: CompletionChunk = serde_json::from_str(data)
         .map_err(|err| ModelError::Protocol(format!("invalid SSE JSON: {err}")))?;
+    if let Some(error) = parsed.error {
+        let message = if ModelError::looks_like_context_limit(&error.to_string()) {
+            "context length exceeded"
+        } else {
+            "provider returned an SSE error"
+        };
+        return Err(ModelError::Protocol(message.into()));
+    }
     let mut events = Vec::new();
     if let Some(value) = parsed.usage {
         *usage = Some(value.into());
@@ -660,6 +702,7 @@ impl ToolCallBuilder {
 
 #[derive(Deserialize)]
 struct CompletionChunk {
+    error: Option<Value>,
     #[serde(default)]
     choices: Vec<Choice>,
     usage: Option<ApiUsage>,
@@ -714,6 +757,24 @@ mod tests {
     use super::*;
     use futures_executor::block_on;
     use futures_util::TryStreamExt;
+
+    #[test]
+    fn stream_context_errors_are_recognized_without_exposing_the_body() {
+        let error = apply_completion_data(
+            r#"{"error":{"code":"context_length_exceeded","message":"private"}}"#,
+            &mut BTreeMap::new(),
+            &mut None,
+            &mut None,
+        )
+        .unwrap_err();
+        assert!(error.is_context_limit());
+        assert!(!error.to_string().contains("private"));
+        assert!(!ModelError::Http {
+            status: 429,
+            message: "Token limit exceeded per minute".into(),
+        }
+        .is_context_limit());
+    }
 
     #[test]
     fn sse_decoder_handles_chunk_boundaries_and_keepalives() {

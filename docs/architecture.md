@@ -30,7 +30,27 @@ runtime dependencies, even when constructing a runtime without tools.
 5. The loop sends JSON results, including tool errors, back to the model
    using the tool call ID. A turn without tool calls completes the run.
    Defaults allow 20 model turns and 64 tool calls. Each prompt is limited
-   to 1 MiB and the accumulated text and tool-result budget is 16 MiB.
+   to 1 MiB. Prompts, accumulated answer text and retained tool results
+   share a 16 MiB safety limit.
+
+## Context window
+
+`Runtime(max_context_tokens=32_768)` sets a soft input budget. Choose a
+value that leaves room for the response (`max_tokens`) in your model's
+window. The estimate uses one token per four characters plus message
+overhead and includes tool definitions, arguments and results. Actual
+token counts depend on the model and language.
+
+Before each request the loop drops the oldest complete assistant/tool
+exchanges until the estimate fits. It keeps the system and user prompts
+and the newest exchange even if those alone exceed the budget. Trimming
+does not remove text from the returned answer.
+
+If the provider reports a context limit before its first event, the loop
+retries once with only those retained prompts and the newest exchange.
+The retry uses the same turn and never re-executes previous tool calls.
+If that request fails or the stream has already produced events, the
+error reaches the caller.
 
 ## Consuming results
 

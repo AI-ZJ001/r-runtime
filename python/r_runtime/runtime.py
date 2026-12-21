@@ -22,6 +22,7 @@ class Runtime:
         model: str | object | None = None,
         provider: str = "deepseek",
         system_prompt: str | None = None,
+        max_context_tokens: int = 32_768,
         max_turns: int = 20,
         max_tool_calls: int = 64,
         max_concurrency: int = 4,
@@ -38,6 +39,8 @@ class Runtime:
         key = f"{provider.upper()}_API_KEY"
         if model_adapter is None and not os.environ.get(key):
             raise builtins.RuntimeError(f"{key} must be set before creating Runtime")
+        if max_context_tokens <= 0:
+            raise ValueError("max_context_tokens must be greater than zero")
         if not 1 <= max_turns <= 1000:
             raise ValueError("max_turns must be between 1 and 1000")
         if not 1 <= max_tool_calls <= 10_000:
@@ -47,6 +50,7 @@ class Runtime:
 
         config = {
             "system_prompt": system_prompt,
+            "max_context_tokens": max_context_tokens,
             "model": (model if isinstance(model, str) else None)
             or os.environ.get("DEEPSEEK_MODEL", "deepseek-flash"),
             "max_turns": max_turns,

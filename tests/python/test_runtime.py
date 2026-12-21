@@ -10,6 +10,15 @@ import r_runtime
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_context_budget_is_independent_of_output_limit(self):
+        with patch.object(r_runtime, "_native", create=True) as native:
+            r_runtime.Runtime(model=object(), max_context_tokens=512, max_tokens=32)
+            config = json.loads(native.NativeRuntime.call_args.args[0])
+            self.assertEqual(config["max_context_tokens"], 512)
+            self.assertEqual(config["max_tokens"], 32)
+            with self.assertRaisesRegex(ValueError, "max_context_tokens"):
+                r_runtime.Runtime(model=object(), max_context_tokens=0)
+
     def test_optional_system_prompt_reaches_native_config(self):
         with patch.object(r_runtime, "_native", create=True) as native:
             r_runtime.Runtime(model=object())

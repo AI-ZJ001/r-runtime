@@ -110,6 +110,9 @@ pub struct RunResult {
 pub struct RuntimeConfig {
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// Approximate input budget for the sliding conversation window.
+    #[serde(default = "default_max_context_tokens")]
+    pub max_context_tokens: usize,
     #[serde(default = "default_model")]
     pub model: String,
     #[serde(default = "default_max_turns")]
@@ -128,6 +131,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             system_prompt: None,
+            max_context_tokens: default_max_context_tokens(),
             model: default_model(),
             max_turns: default_max_turns(),
             max_tool_calls: default_max_tool_calls(),
@@ -140,6 +144,10 @@ impl Default for RuntimeConfig {
 
 fn default_model() -> String {
     "deepseek-flash".to_owned()
+}
+
+fn default_max_context_tokens() -> usize {
+    32_768
 }
 
 fn default_max_turns() -> u32 {
