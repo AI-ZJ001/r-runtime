@@ -3,7 +3,7 @@
 - 版本：v1.0
 - 日期：2026-12-21
 - 负责：架构（Claude）、实现（Codex）、测试（CodeBuddy）
-- 状态：P0 已完成，P1 已实现并通过独立验收，P2 已实现并通过本地验证，待独立验收，P3 起待实现
+- 状态：P0 已完成，P1、P2 已实现并通过独立验收，P3 起待实现
 
 ## 1. 背景与目标
 
@@ -172,9 +172,9 @@ Rust 内核（语言中立 crate）
 | P1.1 | 已验证 | `ff8b2ea8fb85f847ee72b90d94470998477bb881`；独立验收测试 `f717fc8f763c3146cf072355444ee465c0a6730f` | `PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 34 通过；`source .venv/bin/activate && maturin develop --locked` 成功；`.venv/bin/python -m unittest discover -s tests/integration -p test_from_function.py -v` 2 通过（真实 bwrap）；独立验收：Python 单测 36 通过（含补充 `@tool()`），集成测试 11 通过（含真实 bwrap 下 `@tool` 异步执行） | Codex 实现并本地验证 / CodeBuddy 独立验收 |
 | P1.2 | 已验证 | `fd944c7fcd97471ffe49a1317e776ee93e8c93ab`；独立验收测试 `f717fc8f763c3146cf072355444ee465c0a6730f` | `cargo test --workspace` 44 通过、1 忽略（性能测试）；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 35 通过；`source .venv/bin/activate && maturin develop --locked && python -m unittest discover -s tests/integration -v` 10 通过（含隐藏 bwrap）；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 成功，4 条既有警告；独立验收：Rust 44 通过/1 忽略、集成 11 通过，新增隐藏 bwrap 下带沙箱工具 run 的 fail-closed 用例（`worker_failed_to_start`、含安装提示、不执行宿主代码、无私有异常文本） | Codex 实现并本地验证 / CodeBuddy 独立验收 |
 | P1.3 | 已验证 | `8f000b7d21b6270350a5883b5a67480ae64db2ab` | `cargo test --workspace` 44 通过、1 忽略（性能测试）；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 成功，4 条既有警告；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 35 通过；`source .venv/bin/activate && maturin build --locked` 成功，`cp311-abi3` 同一 wheel 在 CPython 3.11.18、3.14.4 安装及真实沙箱 smoke 成功，各 10 项集成测试通过（命令如下）；独立验收：重新 `maturin build --locked` 生成 `cp311-abi3` wheel，干净 CPython 3.11.18/3.14.4 安装后 model-only 构造、`test_layout.py` smoke 与 10 项集成测试均通过 | Codex 实现并本地验证 / CodeBuddy 独立验收 |
-| P2.1 | 本地验证通过 | `6c4deec3568c433ba51adc72a1fb9b7354476bd7` | `cargo test -p r-runtime-tools` 6 通过；工作区复验见下 | 多来源快照、重名、校验、跨来源并发/顺序与串行屏障。禁止 schema 自动读取外部文件或 URL |
-| P2.2 | 本地验证通过 | `215779aa7b11ac328ab4fc25f70623b68aed5a86` | `cargo test -p r-runtime-mcp` 3 单测 + 4 集成通过 | `crates/mcp/tests/fixture.py` 覆盖 stdio、HTTP JSON/SSE、握手、分页缓存、通知、非法帧、重连、超时与取消 |
-| P2.3 | 本地验证通过 | `02a1bcfaac0aa13e5990705e1c86967a299d453f` | Python 单测 39 通过、集成 18 通过（其中 MCP 7 项）；命令见下 | 导出与兼容审查、双层过滤、超时覆盖、混合真实沙箱批次、通知后跨 turn 刷新、崩溃/取消与子进程回收、HTTP GET 推送与取消通知。信任边界见 `docs/security.md` |
+| P2.1 | 已验证 | `6c4deec3568c433ba51adc72a1fb9b7354476bd7`；独立验收测试 `51cef52d831004c3a8fd1a733cf0fc4385329f6f` | `cargo test -p r-runtime-tools` 6 通过；独立验收：工作区 59 通过/1 忽略，新增 `crates/tools/tests/catalog.rs` 2 项公共 API 用例（多来源路由/冻结快照/冲突拒绝/错误分类/超时） | 多来源快照、重名、校验、跨来源并发/顺序与串行屏障。禁止 schema 自动读取外部文件或 URL |
+| P2.2 | 已验证 | `215779aa7b11ac328ab4fc25f70623b68aed5a86`；独立验收测试 `51cef52d831004c3a8fd1a733cf0fc4385329f6f` | `cargo test -p r-runtime-mcp` 3 单测 + 4 集成通过；独立验收：3 单测 + 9 集成通过，新增旧协议版本/可选 listChanged、发现超时、工具过滤与超时覆盖、非法调用结果重连、HTTP 重定向/非法媒体/超长响应、工具名边界与 4096 上限用例 | `crates/mcp/tests/fixture.py` 覆盖 stdio、HTTP JSON/SSE、握手、分页缓存、通知、非法帧、重连、超时与取消 |
+| P2.3 | 已验证 | `02a1bcfaac0aa13e5990705e1c86967a299d453f`；独立验收测试 `51cef52d831004c3a8fd1a733cf0fc4385329f6f` | Python 单测 39 通过、集成 18 通过（其中 MCP 7 项）；独立验收：单测 40 通过、集成 24 通过（其中 MCP 13 项），新增参数校验、拒绝过滤/空允许、命名冲突、远程错误与元数据脱敏、stdio 子进程环境隔离、超时/崩溃回收、服务器过滤、发现超时用例 | 导出与兼容审查、双层过滤、超时覆盖、混合真实沙箱批次、通知后跨 turn 刷新、崩溃/取消与子进程回收、HTTP GET 推送与取消通知。信任边界见 `docs/security.md` |
 | P3.1 | 未开始 | - | - | - |
 | P3.2 | 未开始 | - | - | - |
 | P4.1 | 未开始 | - | - | - |
@@ -196,6 +196,8 @@ python -m unittest discover -s tests/integration -v  # 18 通过
 ```
 
 P2 使用本地模型适配器和本地 MCP fixture，未接入外部服务。MCP 仅支持工具能力，同一服务器串行调用，HTTP 取消为尽力通知，stdio 仅直接管理子进程。超时或取消不能撤销既有副作用。P2.3 同时整理调度器结果类型和 seccomp 系统调用编号转换，消除 P1 的 4 条 lint 警告，沙箱权限不变。
+
+独立验收记录（CodeBuddy，2026-12-21）：验证提交 `51cef52d831004c3a8fd1a733cf0fc4385329f6f`（仅测试改动，未改实现代码）补充 P2.1 公共 API 多来源目录用例、P2.2 MCP 边界/超时/HTTP 传输用例与 P2.3 Python 集成用例；`design/docs/python-first-plan.md` 台账更新见后续 `P2.verify:` 提交。验收命令与结果：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 通过（无警告）；`cargo test --workspace` 59 通过、1 忽略（既有性能测试）；`maturin develop --locked` 成功（cp311-abi3）；`python -m unittest discover -s tests/python -v` 40 通过；`python -m unittest discover -s tests/integration -v` 24 通过（其中 MCP 13 项，真实 bwrap 与本地 MCP fixture）。独立核验 R1–R8：现有 Python API/事件/错误分类通过，无沙箱工具构造与 model-only 运行不探测 bwrap，隐藏 bwrap 下沙箱工具 fail-closed，MCP server 默认沙箱外信任边界已写入 `docs/security.md`，`__all__` 仅做加法且兼容审查已更新，README MCP 示例 API 与实现一致。未发现 P2 实现缺陷或需求偏差。备注：重复运行沙箱 lib 测试时观察到既有测试 `parallel_workers_overlap_and_are_reaped` 的 `/proc/{pid}` 即时检查间歇失败（如 `for i in $(seq 1 20); do cargo test -p r-runtime-sandbox --lib parallel_workers_overlap_and_are_reaped; done` 可在个别次报 `unreaped PID`，随后该 PID 立即消失；另有极少数并发运行时报其他沙箱既有测试断言失败，最终完整工作区测试通过）；该测试来自 P2 前提交 `32dab0e`，非 P2 改动引入。
 
 P1.3 本地安装验证使用 `manylinux_2_39_x86_64` wheel。CI 的 `manylinux_2_28` 构建另行验证。
 
