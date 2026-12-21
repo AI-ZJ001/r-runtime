@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/core",
     "crates/model",
+    "crates/mcp",
     "crates/protocol",
     "crates/runtime",
     "crates/sandbox",

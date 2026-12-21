@@ -1015,6 +1015,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "r-runtime-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "r-runtime-model",
+ "r-runtime-tools",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "r-runtime-model"
 version = "0.1.0"
 dependencies = [

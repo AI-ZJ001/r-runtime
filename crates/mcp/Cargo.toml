@@ -1,0 +1,16 @@
+[package]
+name = "r-runtime-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+r-runtime-model = { path = "../model" }
+r-runtime-tools = { path = "../tools" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
