@@ -3,7 +3,7 @@
 - 版本：v1.0
 - 日期：2026-12-21
 - 负责：架构（Claude）、实现（Codex）、测试（CodeBuddy）
-- 状态：P0 已完成，P1、P2 已实现并通过独立验收，P3 起待实现
+- 状态：P0 已完成，P1、P2 已实现并通过独立验收，P3 已实现并通过本地验证，待独立验收，P4 起待实现
 
 ## 1. 背景与目标
 
@@ -153,13 +153,13 @@ Rust 内核（语言中立 crate）
 
 | 需求 | 设计决策 | 阶段任务 | 代码位置 | 测试/证据 |
 | --- | --- | --- | --- | --- |
-| R1 | D1, D2, D3 | P1.1, P2.3, P5.2 | `python/r_runtime/tools.py`, `mcp.py`, README | `tests/python/test_tools_decorator.py`, `tests/python/test_mcp_config.py` |
-| R2 | D2, D9 | P1.1, P2.1, P2.3 | `python/r_runtime/__init__.py`, `docs/architecture.md` | `tests/python/test_public_types.py` |
-| R3 | D1, D4, D7 | P0, P1.2, P2.1–P2.3 | `crates/core`, `crates/model`, `crates/tools`, `crates/mcp` | `cargo test --workspace` |
-| R4 | D5, D6 | P1.2, P2.1, P2.3, P4.1 | `crates/sandbox`, `docs/security.md` | 真实 bwrap 集成测试 + P4 矩阵 |
-| R5 | D4, D7, D8 | P2, P3 | `crates/tools`, `crates/mcp`, `python/r_runtime` | `tests/integration/test_mcp.py`, `crates/mcp/tests/client.rs` |
-| R6 | D5 | P1.2, P2.3 | `crates/runtime`, `crates/sandbox`, `python/r_runtime/runtime.py` | Python 单测（mock `_native`）+ Rust 单测 |
-| R7 | D5, D7, D8 | P1.2, P2.2, P2.3, P3.1 | `python/r_runtime/errors.py`, `crates/sandbox`, `crates/mcp` | Rust 单测（错误分类）+ `tests/integration/test_mcp.py` |
+| R1 | D1, D2, D3 | P1.1, P2.3, P3.1–P3.2, P5.2 | `python/r_runtime/tools.py`, `mcp.py`, README | `tests/python/test_tools_decorator.py`, `tests/python/test_mcp_config.py`, `tests/python/test_host_tool.py` |
+| R2 | D2, D9 | P1.1, P2.1, P2.3, P3.1–P3.2 | `python/r_runtime/__init__.py`, `docs/architecture.md` | `tests/python/test_public_types.py` |
+| R3 | D1, D4, D6, D7, D8 | P0, P1.2, P2.1–P2.3, P3.1 | `crates/core`, `crates/model`, `crates/tools`, `crates/mcp`, `crates/runtime/src/host.rs` | `cargo test --workspace`, `tests/integration/test_host_callbacks.py` |
+| R4 | D5, D6, D8 | P1.2, P2.1, P2.3, P3.1–P3.2, P3.fix, P4.1 | `crates/sandbox`, `docs/security.md` | `tests/python/test_host_tool.py`、真实 bwrap 混合调用、`parallel_workers_overlap_and_are_reaped` + P4 矩阵 |
+| R5 | D4, D7, D8 | P2, P3 | `crates/tools`, `crates/mcp`, `crates/runtime/src/host.rs`, `python/r_runtime` | `tests/integration/test_mcp.py`, `crates/mcp/tests/client.rs`, `tests/integration/test_host_callbacks.py` |
+| R6 | D5, D8 | P1.2, P2.3, P3.1 | `crates/runtime`, `crates/sandbox`, `python/r_runtime/runtime.py` | Python 单测（mock `_native`）+ Rust 单测 + `test_parallel_order_context_and_nonblocking_sync`（隐藏 bwrap） |
+| R7 | D5, D7, D8 | P1.2, P2.2, P2.3, P3.1 | `python/r_runtime/errors.py`, `crates/sandbox`, `crates/mcp`, `crates/runtime/src/host.rs`, `python/r_runtime/_bridge.py` | Rust 单测（错误分类）+ `tests/integration/test_mcp.py`, `tests/integration/test_host_callbacks.py` |
 | R8 | D9 | P1.3, P5.1 | `crates/runtime/Cargo.toml`, CI | `maturin build`, 干净环境安装测试 |
 
 ### 5.2 追溯台账（每个任务完成后更新）
@@ -175,12 +175,35 @@ Rust 内核（语言中立 crate）
 | P2.1 | 已验证 | `6c4deec3568c433ba51adc72a1fb9b7354476bd7`；独立验收测试 `51cef52d831004c3a8fd1a733cf0fc4385329f6f` | `cargo test -p r-runtime-tools` 6 通过；独立验收：工作区 59 通过/1 忽略，新增 `crates/tools/tests/catalog.rs` 2 项公共 API 用例（多来源路由/冻结快照/冲突拒绝/错误分类/超时） | 多来源快照、重名、校验、跨来源并发/顺序与串行屏障。禁止 schema 自动读取外部文件或 URL |
 | P2.2 | 已验证 | `215779aa7b11ac328ab4fc25f70623b68aed5a86`；独立验收测试 `51cef52d831004c3a8fd1a733cf0fc4385329f6f` | `cargo test -p r-runtime-mcp` 3 单测 + 4 集成通过；独立验收：3 单测 + 9 集成通过，新增旧协议版本/可选 listChanged、发现超时、工具过滤与超时覆盖、非法调用结果重连、HTTP 重定向/非法媒体/超长响应、工具名边界与 4096 上限用例 | `crates/mcp/tests/fixture.py` 覆盖 stdio、HTTP JSON/SSE、握手、分页缓存、通知、非法帧、重连、超时与取消 |
 | P2.3 | 已验证 | `02a1bcfaac0aa13e5990705e1c86967a299d453f`；独立验收测试 `51cef52d831004c3a8fd1a733cf0fc4385329f6f` | Python 单测 39 通过、集成 18 通过（其中 MCP 7 项）；独立验收：单测 40 通过、集成 24 通过（其中 MCP 13 项），新增参数校验、拒绝过滤/空允许、命名冲突、远程错误与元数据脱敏、stdio 子进程环境隔离、超时/崩溃回收、服务器过滤、发现超时用例 | 导出与兼容审查、双层过滤、超时覆盖、混合真实沙箱批次、通知后跨 turn 刷新、崩溃/取消与子进程回收、HTTP GET 推送与取消通知。信任边界见 `docs/security.md` |
-| P3.1 | 未开始 | - | - | - |
-| P3.2 | 未开始 | - | - | - |
+| P3.fix | 本地验证通过 | `8bf1a8c06269c4a9f2908f1f18e46b59d34b336d` | `cargo test -p r-runtime-sandbox --lib parallel_workers_overlap_and_are_reaped` 连续 30 次通过 | 仅改测试，保留直接子进程即时回收、全部后代消失和原并发耗时断言 |
+| P3.1 | 本地验证通过，待独立验收 | `c25c994f45660b47a0cb2f1b68d4b759b6e80c60` | Rust 60 通过、1 忽略，Python 单测 43 通过、集成 31 通过 | `HostTool` 显式信任、闭包、异步、参数校验、三来源同批执行、并发顺序、上下文、恢复、超时、取消、输出限制与脱敏 |
+| P3.2 | 本地验证通过，待独立验收 | `9516302db6b79b8441fb8a9dfeaa61d161743775` | 审查 README、`docs/security.md`、`docs/architecture.md` 对照表与迁移说明，README 闭包示例替换为本地模型适配器后返回 `Desk lamp` | D2/D8 兼容性审查与宿主权限、取消限制说明 |
 | P4.1 | 未开始 | - | - | - |
 | P4.2 | 未开始 | - | - | - |
 | P5.1 | 未开始 | - | - | - |
 | P5.2 | 未开始 | - | - | - |
+
+P3 本地验证（Codex，2026-12-21，Linux / CPython 3.11.18，待独立验收）：
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo fmt --all -- --check  # 通过
+cargo clippy --workspace  # 通过，无警告
+cargo test --workspace  # 60 通过、1 忽略（既有性能测试）
+source .venv/bin/activate
+maturin develop --locked  # 成功，cp311-abi3
+python -m unittest discover -s tests/python -v  # 43 通过
+python -m unittest discover -s tests/integration -v  # 31 通过（含真实 bwrap 和本地 MCP）
+python -W error -m unittest discover -s tests/integration -p test_host_callbacks.py -v  # 7 项，连续 5 次通过
+```
+
+P3.1 使用本地模型适配器，无需外部服务。每次运行绑定调用方 asyncio 事件循环与上下文。
+宿主回调不受沙箱隔离，超时或取消只能请求协作退出，不能强制终止执行中的线程或撤销副作用。
+未退出的回调继续占用宿主并发名额。输出上限约束返回的 JSON，不能限制宿主内存分配。
+
+P3.fix 复现并检查了 `/proc/<pid>/stat`，观察到直接子进程回收后，已被重新托管的
+`bwrap` 命名空间辅助进程短暂处于 Z 状态。测试仍立即断言 3 个直接子进程消失，
+对其余跟踪到的 PID 最多轮询 1 秒，仍存在则失败。该等待不计入批次耗时，生产代码未变。
 
 P2 本地验证（Codex，2026-12-21，Linux / CPython 3.11，待独立验收）：
 
