@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import unittest
 from functools import partial
+from pathlib import Path
 from unittest.mock import patch
 
 import r_runtime
-from r_runtime import HostTool, Runtime, ToolRegistrationError, tool
+from r_runtime import HostTool, PythonTool, Runtime, ToolRegistrationError, tool
 
 
 class HostToolTests(unittest.TestCase):
@@ -66,3 +67,10 @@ class HostToolTests(unittest.TestCase):
             HostTool(42, trusted=True)
         with self.assertRaisesRegex(ToolRegistrationError, "annotation"):
             HostTool(lambda x: x, trusted=True, name="identity")
+        sandboxed = PythonTool(
+            "sandboxed", "my_tools:run", "Run sandboxed", {"type": "object"}, (str(Path.cwd()),)
+        )
+        with self.assertRaisesRegex(ToolRegistrationError, "callable"):
+            HostTool(sandboxed, trusted=True)
+        with self.assertRaisesRegex(ToolRegistrationError, "module-level"):
+            tool(sandboxed)

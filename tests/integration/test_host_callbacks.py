@@ -218,3 +218,116 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
             results = await asyncio.gather(run("a"), run("b"))
         self.assertEqual(peak, 2)
         self.assertEqual(results, [[[tag, i] for i in range(5)] for tag in "ab"])
+
+    async def test_sync_callbacks_overlap_without_gil_deadlock(self):
+        barrier = threading.Barrier(2, timeout=2)
+
+        def worker(value: int):
+            barrier.wait()
+            return value
+
+        model = Model(("worker", {"value": 1}), ("worker", {"value": 2}))
+        tool = HostTool(worker, trusted=True, parallel_safe=True)
+        runtime = Runtime(model=model, tools=[tool], max_concurrency=2)
+        async with asyncio.timeout(5):
+            result = await runtime.run("test")
+        self.assertEqual(json.loads(result.text), [1, 2])
+
+    async def test_async_timeout_frees_capacity_for_next_call(self):
+        started, stopped = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def flaky():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            return "recovered"
+
+        tool = HostTool(flaky, trusted=True, timeout_ms=200)
+        runtime = Runtime(model=Model(("flaky", {})), tools=[tool], max_concurrency=1)
+        async with asyncio.timeout(5):
+            first = json.loads((await runtime.run("test")).text)
+            await started.wait()
+            await stopped.wait()
+            second = json.loads((await runtime.run("test")).text)
+        self.assertEqual(first[0]["error"]["code"], "tool_timeout")
+        self.assertEqual(second, ["recovered"])
+        self.assertEqual(calls, 2)
+
+    async def test_cancel_while_queued_for_host_slot_releases_cleanly(self):
+        started, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        queued_calls = []
+
+        def blocked():
+            loop.call_soon_threadsafe(started.set)
+            release.wait(5)
+            return "done"
+
+        def queued():
+            queued_calls.append(1)
+            return "queued"
+
+        class TwoRunModel:
+            def __init__(self):
+                self.runs = 0
+                self.second = asyncio.Event()
+
+            async def stream(self, request):
+                if request.messages[-1]["role"] == "user":
+                    self.runs += 1
+                    yield ModelEvent.tool_call("0", "blocked" if self.runs == 1 else "queued", "{}")
+                else:
+                    tool_messages = [m for m in request.messages if m["role"] == "tool"]
+                    if self.runs == 1 and len(tool_messages) == 1:
+                        self.second.set()
+                        yield ModelEvent.tool_call("1", "queued", "{}")
+                    else:
+                        results = [json.loads(m["content"]) for m in tool_messages]
+                        yield ModelEvent.text_delta(json.dumps(results))
+                yield ModelEvent.completed()
+
+        model = TwoRunModel()
+        tools = [
+            HostTool(blocked, trusted=True, timeout_ms=200),
+            HostTool(queued, trusted=True, timeout_ms=5000),
+        ]
+        runtime = Runtime(model=model, tools=tools, max_concurrency=1)
+        try:
+            async with asyncio.timeout(5):
+                task = asyncio.create_task(runtime.run("test"))
+                await started.wait()
+                await model.second.wait()
+                # Let the scheduler dispatch the queued call onto the held host slot.
+                await asyncio.sleep(0.1)
+                self.assertFalse(task.done())
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertEqual(queued_calls, [])
+                release.set()
+                result = await runtime.run("test")
+            self.assertEqual(json.loads(result.text), ["queued"])
+            self.assertEqual(queued_calls, [1])
+        finally:
+            release.set()
+
+    async def test_cleared_trust_after_registration_does_not_run_callback(self):
+        calls = 0
+
+        def callback():
+            nonlocal calls
+            calls += 1
+            return "ran"
+
+        tool = HostTool(callback, trusted=True)
+        runtime = Runtime(model=Model(("callback", {})), tools=[tool])
+        object.__setattr__(tool, "trusted", False)
+        result = await runtime.run("test")
+        self.assertEqual(calls, 0)
+        self.assertEqual(json.loads(result.text)[0]["error"]["code"], "tool_error")
