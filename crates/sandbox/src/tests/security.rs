@@ -246,6 +246,7 @@ def read_text(path):
         r#"{"protocol_version":1,"tool_call_id":"call","ok":true}"#,
         r#"{"protocol_version":1,"tool_call_id":"call","ok":true,"value":1,"extra":"private-canary"}"#,
         r#"{"protocol_version":1,"tool_call_id":"call","ok":false,"value":1,"error":"private-canary"}"#,
+        r#"{"protocol_version":1,"tool_call_id":"call","ok":true,"value":1,"error":"private-canary"}"#,
         r#"{"protocol_version":1,"tool_call_id":"call","ok":true,"value":1}
 {}"#,
     ] {
