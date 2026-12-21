@@ -3,7 +3,7 @@
 - 版本：v1.0
 - 日期：2026-12-21
 - 负责：架构（Claude）、实现（Codex）、测试（CodeBuddy）
-- 状态：P0 已完成，P1、P2 已实现并通过独立验收，P3 已实现并通过本地验证，待独立验收，P4 起待实现
+- 状态：P0 已完成，P1、P2、P3 已实现并通过独立验收，P4 起待实现
 
 ## 1. 背景与目标
 
@@ -175,9 +175,9 @@ Rust 内核（语言中立 crate）
 | P2.1 | 已验证 | `6c4deec3568c433ba51adc72a1fb9b7354476bd7`；独立验收测试 `51cef52d831004c3a8fd1a733cf0fc4385329f6f` | `cargo test -p r-runtime-tools` 6 通过；独立验收：工作区 59 通过/1 忽略，新增 `crates/tools/tests/catalog.rs` 2 项公共 API 用例（多来源路由/冻结快照/冲突拒绝/错误分类/超时） | 多来源快照、重名、校验、跨来源并发/顺序与串行屏障。禁止 schema 自动读取外部文件或 URL |
 | P2.2 | 已验证 | `215779aa7b11ac328ab4fc25f70623b68aed5a86`；独立验收测试 `51cef52d831004c3a8fd1a733cf0fc4385329f6f` | `cargo test -p r-runtime-mcp` 3 单测 + 4 集成通过；独立验收：3 单测 + 9 集成通过，新增旧协议版本/可选 listChanged、发现超时、工具过滤与超时覆盖、非法调用结果重连、HTTP 重定向/非法媒体/超长响应、工具名边界与 4096 上限用例 | `crates/mcp/tests/fixture.py` 覆盖 stdio、HTTP JSON/SSE、握手、分页缓存、通知、非法帧、重连、超时与取消 |
 | P2.3 | 已验证 | `02a1bcfaac0aa13e5990705e1c86967a299d453f`；独立验收测试 `51cef52d831004c3a8fd1a733cf0fc4385329f6f` | Python 单测 39 通过、集成 18 通过（其中 MCP 7 项）；独立验收：单测 40 通过、集成 24 通过（其中 MCP 13 项），新增参数校验、拒绝过滤/空允许、命名冲突、远程错误与元数据脱敏、stdio 子进程环境隔离、超时/崩溃回收、服务器过滤、发现超时用例 | 导出与兼容审查、双层过滤、超时覆盖、混合真实沙箱批次、通知后跨 turn 刷新、崩溃/取消与子进程回收、HTTP GET 推送与取消通知。信任边界见 `docs/security.md` |
-| P3.fix | 本地验证通过 | `8bf1a8c06269c4a9f2908f1f18e46b59d34b336d` | `cargo test -p r-runtime-sandbox --lib parallel_workers_overlap_and_are_reaped` 连续 30 次通过 | 仅改测试，保留直接子进程即时回收、全部后代消失和原并发耗时断言 |
-| P3.1 | 本地验证通过，待独立验收 | `c25c994f45660b47a0cb2f1b68d4b759b6e80c60` | Rust 60 通过、1 忽略，Python 单测 43 通过、集成 31 通过 | `HostTool` 显式信任、闭包、异步、参数校验、三来源同批执行、并发顺序、上下文、恢复、超时、取消、输出限制与脱敏 |
-| P3.2 | 本地验证通过，待独立验收 | `9516302db6b79b8441fb8a9dfeaa61d161743775` | 审查 README、`docs/security.md`、`docs/architecture.md` 对照表与迁移说明，README 闭包示例替换为本地模型适配器后返回 `Desk lamp` | D2/D8 兼容性审查与宿主权限、取消限制说明 |
+| P3.fix | 已验证 | `8bf1a8c06269c4a9f2908f1f18e46b59d34b336d`；独立验收测试 `635e506dbdb27fcf7016b32aea3028aabec260b6` | 独立验收：`cargo test -p r-runtime-sandbox --lib parallel_workers_overlap_and_are_reaped` 连续 30 次通过（0 失败） | 仅改测试，保留直接子进程即时回收、全部后代消失（1 秒内有界等待）和原并发耗时断言，未弱化安全断言 |
+| P3.1 | 已验证 | `c25c994f45660b47a0cb2f1b68d4b759b6e80c60`；独立验收测试 `635e506dbdb27fcf7016b32aea3028aabec260b6` | 独立验收：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 无警告；`cargo test --workspace` 60 通过、1 忽略；`maturin develop --locked` 成功；Python 单测 43 通过；集成 35 通过（HostTool 11 项连续 5 次通过） | `HostTool` 显式信任、闭包、异步、参数校验、三来源同批执行、并发顺序、上下文、恢复、超时、取消、输出限制与脱敏；补充同步并发无 GIL 死锁、异步超时后容量恢复、排队等待槽位时取消不执行且不泄漏槽位、注册后信任撤销不执行回调、拒绝将 `PythonTool` 包装为 `HostTool` 用例 |
+| P3.2 | 已验证 | `9516302db6b79b8441fb8a9dfeaa61d161743775`；独立验收测试 `635e506dbdb27fcf7016b32aea3028aabec260b6` | 独立验收：审查 README、`docs/security.md`、`docs/architecture.md`：三来源对照表、HostTool 未沙箱与显式信任、与沙箱工具/MCP 对比、从 `@tool`/`PythonTool` 迁移指引及“失败不降级到宿主”均明确 | D2/D8 兼容性审查与宿主权限、取消限制说明 |
 | P4.1 | 未开始 | - | - | - |
 | P4.2 | 未开始 | - | - | - |
 | P5.1 | 未开始 | - | - | - |
@@ -204,6 +204,8 @@ P3.1 使用本地模型适配器，无需外部服务。每次运行绑定调用
 P3.fix 复现并检查了 `/proc/<pid>/stat`，观察到直接子进程回收后，已被重新托管的
 `bwrap` 命名空间辅助进程短暂处于 Z 状态。测试仍立即断言 3 个直接子进程消失，
 对其余跟踪到的 PID 最多轮询 1 秒，仍存在则失败。该等待不计入批次耗时，生产代码未变。
+
+独立验收记录（CodeBuddy，2026-12-21）：验证提交 `635e506dbdb27fcf7016b32aea3028aabec260b6`（仅测试改动，未改实现代码）补充 P3.1 独立边界用例：同步并发 HostTool 回调使用线程屏障确认无 GIL 死锁、异步回调超时后下一次调用可复用容量、排队等待宿主槽位时取消运行不会执行排队回调且释放后槽位可复用、Runtime 注册后撤销信任不会执行回调、拒绝将 `PythonTool` 当作 `HostTool` 注册；`design/docs/python-first-plan.md` 台账更新见后续 `P3.verify:` 提交。验收命令与结果：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 无警告；`cargo test --workspace` 60 通过、1 忽略（既有性能测试）；`maturin develop --locked` 成功（cp311-abi3）；`python -m unittest discover -s tests/python -v` 43 通过；`python -m unittest discover -s tests/integration -v` 35 通过（真实 bwrap 与本地 MCP fixture；HostTool 11 项连续 5 次通过）；`cargo test -p r-runtime-sandbox --lib parallel_workers_overlap_and_are_reaped` 连续 30 次通过。独立核验 R1–R8 与 P3 验收项：HostTool 仅接受字面 `trusted=True`，注册与调用前均校验信任，缺失/假值/非布尔值及篡改均拒绝且不静默回退；同步/异步回调、闭包、绑定方法与 `partial` 可用；名称/描述/schema 推断与显式覆盖正确；HostSource 作为 `ToolSource` 经 ToolCatalog/ToolScheduler 调度，核心 crate 不感知来源，真实沙箱 Python 工具 + MCP + HostTool 同批执行通过；输出上限按 UTF-8 字节约束并脱敏，超时/取消/错误分类正确且不泄漏异常文本或密钥；取消排队等待与超时后槽位不会泄漏；公开 `__all__` 仅新增 `HostTool`，兼容审查已更新。P3.fix 提交 8bf1a8c 仅改测试，仍立即断言 3 个直接子进程被回收、所有后代在 1 秒内有界消失并保留原并发耗时断言，未弱化沙箱安全断言。P3.2 文档明确 HostTool 在宿主进程未沙箱运行、必须显式信任、与沙箱 `@tool`/`PythonTool` 及 MCP server 的对比、迁移指引和不降级保证。P1/P2 既有测试全部通过，无回归。未发现 P3 实现缺陷或需求偏差。备注：`cargo clippy --workspace --all-targets` 在既有 `crates/model/src/lib.rs:1148` 测试辅助函数上有一条 `clippy::type_complexity` 提示，非 P3 改动，要求的 `cargo clippy --workspace` 无警告。
 
 P2 本地验证（Codex，2026-12-21，Linux / CPython 3.11，待独立验收）：
 
