@@ -1,7 +1,22 @@
 import unittest
 from pathlib import Path
 
-from r_runtime.tools import PythonTool, SandboxPolicy
+import r_runtime
+from r_runtime import PythonTool, SandboxPolicy
+
+
+class PublicApiTests(unittest.TestCase):
+    def test_frozen_exports(self):
+        expected = {
+            "ModelAdapter", "ModelError", "ModelEvent", "ModelRequest",
+            "PythonTool", "RRuntimeError", "RunResult", "Runtime", "RuntimeEvent",
+            "SandboxError", "SandboxPolicy", "ToolError", "ToolRegistrationError",
+        }
+        self.assertCountEqual(r_runtime.__all__, expected)
+        for name in expected:
+            value = getattr(r_runtime, name)
+            self.assertIsInstance(value, type)
+            self.assertFalse(value.__module__.startswith("r_runtime._"))
 
 
 class SandboxPolicyTests(unittest.TestCase):

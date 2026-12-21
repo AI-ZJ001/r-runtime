@@ -2,6 +2,10 @@
 
 Rust-owned Agent Runtime with a Python API. The first prototype runs its Agent Loop and model provider in Rust, and executes Python tools in a Linux OS sandbox.
 
+See [architecture and public API](docs/architecture.md), [sandbox guarantees](docs/security.md)
+and [latency measurement](docs/performance.md). Install a compatible wheel with
+`python -m pip install ./path/to/package.whl`. Linux bubblewrap is installed separately.
+
 ## Development setup
 
 Requires Rust, Python 3.11+, Maturin, and Linux bubblewrap (`bwrap`). The host kernel must permit the user, PID, IPC, and network namespaces used by the sandbox. Docker is not required.
@@ -72,7 +76,7 @@ def read_text(path: str) -> str:
 
 The worker's current directory is the first writable root, or the first read-only root when no writable root is configured. In the example that is the `workspace` directory, so `path="report.txt"` resolves inside that root.
 
-`runtime.stream(prompt)` yields `RuntimeEvent` objects. Python callables must be top-level importable functions. The sandbox mounts only configured tool source, Python runtime roots, and declared data roots. Files are read-only unless included in `write_roots`. Worker network access is disabled.
+`runtime.stream(prompt)` yields `RuntimeEvent` objects. Python callables must be top-level importable functions. The worker can read system libraries, whole Python prefixes, tool source and declared data roots. Use `write_roots` for persistent outputs. Worker network access is disabled.
 
 ## Security scope
 
