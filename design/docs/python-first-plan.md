@@ -3,7 +3,7 @@
 - 版本：v1.0
 - 日期：2026-12-21
 - 负责：架构（Claude）、实现（Codex）、测试（CodeBuddy）
-- 状态：P0 已完成，P1 起待实现
+- 状态：P0 已完成，P1 已实现并通过本地验证，P2 起待实现
 
 ## 1. 背景与目标
 
@@ -169,9 +169,9 @@ Rust 内核（语言中立 crate）
 | P0.1 | 已完成 | 待提交 | 文档审查 | 本文件 |
 | P0.2 | 已完成 | 待提交 | 架构图文件审查 | `design/pic/python-first-architecture.excalidraw` |
 | P0.3 | 待验证 | - | `cargo test --workspace`；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` | CodeBuddy |
-| P1.1 | 未开始 | - | - | Codex 实现 / CodeBuddy 验证 |
-| P1.2 | 未开始 | - | - | Codex 实现 / CodeBuddy 验证 |
-| P1.3 | 未开始 | - | - | Codex 实现 / CodeBuddy 验证 |
+| P1.1 | 已验证 | `ff8b2ea8fb85f847ee72b90d94470998477bb881` | `PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 34 通过；`source .venv/bin/activate && maturin develop --locked` 成功；`.venv/bin/python -m unittest discover -s tests/integration -p test_from_function.py -v` 2 通过（真实 bwrap） | Codex 实现并本地验证 / CodeBuddy 独立验收 |
+| P1.2 | 已验证 | `fd944c7fcd97471ffe49a1317e776ee93e8c93ab` | `cargo test --workspace` 44 通过、1 忽略（性能测试）；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 35 通过；`source .venv/bin/activate && maturin develop --locked && python -m unittest discover -s tests/integration -v` 10 通过（含隐藏 bwrap）；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 成功，4 条既有警告 | Codex 实现并本地验证 / CodeBuddy 独立验收 |
+| P1.3 | 已验证 | `8f000b7d21b6270350a5883b5a67480ae64db2ab` | `cargo test --workspace` 44 通过、1 忽略（性能测试）；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 成功，4 条既有警告；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 35 通过；`source .venv/bin/activate && maturin build --locked` 成功，`cp311-abi3` 同一 wheel 在 CPython 3.11.18、3.14.4 安装及真实沙箱 smoke 成功，各 10 项集成测试通过（命令如下） | Codex 实现并本地验证 / CodeBuddy 独立验收 |
 | P2.1 | 未开始 | - | - | - |
 | P2.2 | 未开始 | - | - | - |
 | P2.3 | 未开始 | - | - | - |
@@ -181,6 +181,19 @@ Rust 内核（语言中立 crate）
 | P4.2 | 未开始 | - | - | - |
 | P5.1 | 未开始 | - | - | - |
 | P5.2 | 未开始 | - | - | - |
+
+P1.3 本地安装验证使用 `manylinux_2_39_x86_64` wheel。CI 的 `manylinux_2_28` 构建另行验证。
+
+```bash
+source .venv/bin/activate && maturin build --locked
+test -f target/wheels/*-cp311-abi3-*.whl
+for v in 3.11 3.14; do
+    uv venv --python "$v" "target/verified-$v" &&
+    uv pip install --no-index --no-deps --python "target/verified-$v/bin/python" target/wheels/*-cp311-abi3-*.whl &&
+    "target/verified-$v/bin/python" -I tests/integration/test_layout.py &&
+    "target/verified-$v/bin/python" -I -m unittest discover -s tests/integration -v || exit 1
+done
+```
 
 ### 5.3 协作与提交约定
 
