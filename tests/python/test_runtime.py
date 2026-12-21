@@ -5,9 +5,22 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import r_runtime
+
+
+class SandboxCheckTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_implicit_check_and_explicit_failure_is_actionable(self):
+        with patch.object(r_runtime, "_native", create=True) as native:
+            check = AsyncMock(side_effect=RuntimeError("Install bubblewrap to run tools"))
+            native.NativeRuntime.return_value.check_sandbox = check
+            runtime = r_runtime.Runtime(model=object())
+            self.assertEqual(json.loads(native.NativeRuntime.call_args.args[1]), [])
+            check.assert_not_called()
+            with self.assertRaisesRegex(r_runtime.SandboxError, "Install bubblewrap"):
+                await runtime.check_sandbox()
+            check.assert_awaited_once_with()
 
 
 class RuntimeTests(unittest.TestCase):

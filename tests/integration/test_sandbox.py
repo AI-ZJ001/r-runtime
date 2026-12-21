@@ -1,0 +1,77 @@
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from r_runtime import ModelEvent, PythonTool, Runtime, SandboxPolicy
+
+
+class LocalModel:
+    async def stream(self, request):
+        if request.messages[-1]["role"] == "user":
+            yield ModelEvent.tool_call("call", "test_tool", "{}")
+        else:
+            yield ModelEvent.text_delta(request.messages[-1]["content"])
+        yield ModelEvent.completed()
+
+
+class SandboxTests(unittest.IsolatedAsyncioTestCase):
+    def test_without_bubblewrap(self):
+        # Hide the real binary only in the child mount namespace.
+        command = []
+        if shutil.which("bwrap"):
+            command = ["bwrap", "--ro-bind", "/", "/"]
+            for root in ("/usr/bin", "/bin", "/usr/local/bin"):
+                path = Path(root, "bwrap")
+                if path.is_file():
+                    command.extend(["--ro-bind", "/dev/null", str(path)])
+            command.append("--")
+        subprocess.run([*command, sys.executable, "-c", """
+import asyncio
+from r_runtime import ModelEvent, Runtime, SandboxError
+
+class TextModel:
+    async def stream(self, request):
+        yield ModelEvent.text_delta("ok")
+        yield ModelEvent.completed()
+
+async def main():
+    runtime = Runtime(model=TextModel())
+    assert (await runtime.run("hello")).text == "ok"
+    try:
+        await runtime.check_sandbox()
+    except SandboxError as exc:
+        assert "Install" in str(exc) and "bwrap" in str(exc)
+    else:
+        raise AssertionError("missing bwrap was accepted")
+
+asyncio.run(main())
+"""], check=True, timeout=15)
+
+    async def test_distinct_failures_reach_stream_and_model_without_private_text(self):
+        cases = (
+            ("import os; os._exit(127)", 5000, "worker_failed_to_start", "shared libraries"),
+            ("raise ValueError('private-canary')", 5000, "tool_error", "ValueError"),
+            ("import time; time.sleep(5)", 50, "tool_timeout", "timeout_ms"),
+        )
+        for body, timeout, code, hint in cases:
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as root:
+                Path(root, "sample.py").write_text(f"def run():\n    {body}\n")
+                tool = PythonTool(
+                    name="test_tool", description="Test errors", import_path="sample:run",
+                    import_roots=(root,), input_schema={"type": "object"},
+                    sandbox=SandboxPolicy(timeout_ms=timeout),
+                )
+                runtime = Runtime(model=LocalModel(), tools=[tool])
+                await runtime.check_sandbox()
+                events = [event async for event in runtime.stream("test")]
+                self.assertNotIn("private-canary", repr(events))
+                self.assertEqual(events[-1].type, "run_completed", events)
+                error = json.loads(events[-1].data["text"])["error"]
+                self.assertEqual(error["code"], code)
+                self.assertIn(hint, error["message"])
+                finished, = [event for event in events if event.type == "tool_finished"]
+                self.assertEqual(finished.data["error"], error)

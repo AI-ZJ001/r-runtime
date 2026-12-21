@@ -63,14 +63,18 @@ a fresh process and scratch space. See [latency measurements](performance.md).
 The encoded request is capped at 1 MiB. The response is capped at 4 MiB or
 the configured output limit, whichever is smaller. Stderr is capped at
 64 KiB. Direct file-descriptor writes can corrupt the protocol. Keep tool
-return values JSON-compatible. Python exceptions normally return the class
-name without the exception text. A nonzero exit with no stdout reports a
+return values JSON-compatible. Rust forwards recognized exception class
+names or a generic diagnostic, omitting exception text and stderr.
+A nonzero exit with no stdout reports a
 worker startup failure and exit status. Check bubblewrap, the interpreter
 and shared libraries first. An abrupt tool crash before replying can produce
 the same symptom.
 
-Runtime construction checks bubblewrap's FD mount and seccomp options and
-runs a namespace probe. Missing capabilities fail closed. Filter setup and
+Construction and model-only runs skip bubblewrap discovery. The first
+sandboxed call or `await runtime.check_sandbox()` checks bubblewrap's FD
+mount and seccomp options and runs a namespace probe. A completed probe
+is cached per runtime, including failures. The first call's timeout covers
+any probe it needs. Missing capabilities fail closed. Filter setup and
 mount failures during a call also fail that call. There is no unsandboxed
 fallback. Run the Linux tests on the deployment kernel before relying on
 isolation. The backend targets Linux only and cannot protect against a

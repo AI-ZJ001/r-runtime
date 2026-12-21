@@ -58,6 +58,7 @@ fn native_provider(name: &str, model: &str) -> PyResult<Arc<dyn ModelProvider>> 
 #[pyclass(name = "NativeRuntime", module = "r_runtime._native")]
 struct PyNativeRuntime {
     inner: Arc<NativeRuntime>,
+    executor: Arc<SandboxedPythonExecutor>,
 }
 
 #[pymethods]
@@ -107,17 +108,25 @@ impl PyNativeRuntime {
         };
         let registry =
             ToolRegistry::new(tools).map_err(|err| PyValueError::new_err(err.to_string()))?;
-        let scheduler = ToolScheduler::new(
-            registry,
-            Arc::new(
-                SandboxedPythonExecutor::new(SandboxConfig::new(python_executable, python_roots))
-                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
-            ),
-            config.max_concurrency,
-        )
-        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let executor = Arc::new(
+            SandboxedPythonExecutor::new(SandboxConfig::new(python_executable, python_roots))
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
+        );
+        let scheduler = ToolScheduler::new(registry, executor.clone(), config.max_concurrency)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
         Ok(Self {
             inner: Arc::new(AgentRuntime::new(provider, scheduler, config)),
+            executor,
+        })
+    }
+
+    fn check_sandbox<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let executor = self.executor.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            executor
+                .check_sandbox()
+                .await
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))
         })
     }
 
@@ -168,9 +177,14 @@ impl PyNativeRuntime {
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
         let runtime = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
-            let _ = runtime.run(prompt, task_cancellation, sender).await;
-        });
+        // A spawned stream needs the caller's asyncio loop for Python adapters.
+        let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+        pyo3_async_runtimes::tokio::get_runtime().spawn(pyo3_async_runtimes::tokio::scope(
+            locals,
+            async move {
+                let _ = runtime.run(prompt, task_cancellation, sender).await;
+            },
+        ));
         Py::new(
             py,
             PyRunStream {

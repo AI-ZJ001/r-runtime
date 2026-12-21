@@ -42,15 +42,19 @@ impl SandboxConfig {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum SandboxError {
     #[error("Linux bubblewrap sandbox is unsupported on this platform")]
     UnsupportedPlatform,
-    #[error("bubblewrap is unavailable")]
+    #[error(
+        "bubblewrap is unavailable. Install an executable bwrap in /usr/bin, /bin or /usr/local/bin"
+    )]
     BubblewrapUnavailable,
-    #[error("bubblewrap does not support the required FD-based mount options")]
+    #[error("upgrade bubblewrap to a version supporting --ro-bind-fd, --bind-fd and --seccomp")]
     BubblewrapTooOld,
-    #[error("the host cannot start the required Linux sandbox namespaces")]
+    #[error(
+        "the host cannot start the Linux sandbox. Check user, PID, IPC and network namespace permissions"
+    )]
     SandboxUnavailable,
     #[error("sandbox policy is invalid: {0}")]
     InvalidPolicy(String),
@@ -63,7 +67,7 @@ pub enum SandboxError {
     #[error("sandbox setup failed: {0}")]
     Setup(String),
     #[error(
-        "sandbox worker failed to start or exited before replying ({0}); check bubblewrap, Python and its shared libraries"
+        "sandbox worker failed to start or exited before replying ({0}). Check bubblewrap, the Python interpreter and its shared libraries"
     )]
     WorkerFailedToStart(std::process::ExitStatus),
     #[error("sandbox worker failed: {0}")]
@@ -74,31 +78,47 @@ pub enum SandboxError {
 
 pub struct SandboxedPythonExecutor {
     config: SandboxConfig,
-    bwrap: PathBuf,
+    #[cfg(target_os = "linux")]
+    bwrap: tokio::sync::OnceCell<Result<PathBuf, SandboxError>>,
 }
 
 impl SandboxedPythonExecutor {
     pub fn new(config: SandboxConfig) -> Result<Self, SandboxError> {
         validate_interpreter(&config.python_executable, &config.python_roots)?;
+        Ok(Self {
+            config,
+            #[cfg(target_os = "linux")]
+            bwrap: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    /// Warm the same per-executor capability check used by the first call.
+    pub async fn check_sandbox(&self) -> Result<(), SandboxError> {
         #[cfg(target_os = "linux")]
         {
-            let bwrap = match &config.bwrap {
-                Some(path) => {
-                    if !path.is_absolute() || !path.is_file() {
-                        return Err(SandboxError::BubblewrapUnavailable);
-                    }
-                    path.clone()
-                }
-                None => discover_bwrap().ok_or(SandboxError::BubblewrapUnavailable)?,
-            };
-            probe_bwrap(&bwrap)?;
-            Ok(Self { config, bwrap })
+            self.bwrap().await.map(|_| ())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = config;
             Err(SandboxError::UnsupportedPlatform)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn bwrap(&self) -> Result<&Path, SandboxError> {
+        self.bwrap
+            .get_or_init(|| async {
+                let path = match &self.config.bwrap {
+                    Some(path) if path.is_absolute() && path.is_file() => path.clone(),
+                    Some(_) => return Err(SandboxError::BubblewrapUnavailable),
+                    None => discover_bwrap().ok_or(SandboxError::BubblewrapUnavailable)?,
+                };
+                probe_bwrap(&path).await?;
+                Ok(path)
+            })
+            .await
+            .as_deref()
+            .map_err(Clone::clone)
     }
 
     #[cfg(target_os = "linux")]
@@ -137,6 +157,11 @@ impl SandboxedPythonExecutor {
                 "tool request exceeds 1 MiB".into(),
             ));
         }
+        let bwrap = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(SandboxError::Cancelled),
+            result = self.bwrap() => result?,
+        };
         let paths = resolve_paths(&self.config, &tool)?;
         let mut bind_files = Vec::with_capacity(paths.mounts.len());
         let mut bind_fds = Vec::with_capacity(paths.mounts.len());
@@ -149,7 +174,7 @@ impl SandboxedPythonExecutor {
         let filter = seccomp_program(network).ok_or(SandboxError::SeccompUnavailable)?;
         let filter_file = seccomp_file(&filter)?;
         let filter_fd = std::os::fd::AsRawFd::as_raw_fd(&filter_file);
-        let mut command = Command::new(&self.bwrap);
+        let mut command = Command::new(bwrap);
         command.kill_on_drop(true);
         command
             .arg("--die-with-parent")
@@ -239,7 +264,7 @@ impl SandboxedPythonExecutor {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .map_err(|_| SandboxError::Setup("could not start bubblewrap".into()))?;
+            .map_err(|_| SandboxError::BubblewrapUnavailable)?;
         tracing::debug!(
             duration_ms = spawn_started.elapsed().as_millis() as u64,
             "bwrap spawned"
@@ -305,9 +330,30 @@ impl SandboxedPythonExecutor {
         }
         match (response.ok, response.error) {
             (true, None) => Ok(response.value),
-            (false, Some(error)) => Err(SandboxError::Worker(error)),
+            (false, Some(error)) => Err(SandboxError::Worker(safe_worker_error(&error).into())),
             _ => Err(SandboxError::InvalidResult),
         }
+    }
+}
+
+// Only return known diagnostics across the untrusted worker boundary.
+fn safe_worker_error(message: &str) -> &str {
+    match message {
+        "tool result exceeds 4 MiB"
+        | "tool raised ValueError"
+        | "tool raised TypeError"
+        | "tool raised RuntimeError"
+        | "tool raised KeyError"
+        | "tool raised IndexError"
+        | "tool raised FileNotFoundError"
+        | "tool raised PermissionError"
+        | "tool raised MemoryError"
+        | "tool raised OSError"
+        | "tool raised ZeroDivisionError" => message,
+        "tool raised ImportError" | "tool raised ModuleNotFoundError" => {
+            "tool import failed. Check import_roots and installed dependencies"
+        }
+        _ => "tool execution failed. Check the tool implementation and arguments",
     }
 }
 
@@ -327,6 +373,15 @@ impl ToolExecutor for SandboxedPythonExecutor {
                 .await
                 .map_err(|err| match err {
                     SandboxError::Cancelled => ToolError::Cancelled(tool.name),
+                    SandboxError::BubblewrapUnavailable
+                    | SandboxError::BubblewrapTooOld
+                    | SandboxError::SandboxUnavailable
+                    | SandboxError::SeccompUnavailable
+                    | SandboxError::Setup(_)
+                    | SandboxError::WorkerFailedToStart(_) => ToolError::WorkerFailedToStart {
+                        tool: tool.name,
+                        message: err.to_string(),
+                    },
                     SandboxError::OutputLimit => ToolError::Execution {
                         tool: tool.name,
                         message: "tool output exceeded its limit".into(),
@@ -343,9 +398,9 @@ impl ToolExecutor for SandboxedPythonExecutor {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (tool, call, cancellation);
-            Err(ToolError::Execution {
-                tool: "unknown".into(),
+            let _ = (call, cancellation);
+            Err(ToolError::WorkerFailedToStart {
+                tool: tool.name,
                 message: SandboxError::UnsupportedPlatform.to_string(),
             })
         }
@@ -596,11 +651,16 @@ fn discover_bwrap() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_bwrap(path: &Path) -> Result<(), SandboxError> {
-    let help = std::process::Command::new(path)
+async fn probe_bwrap(path: &Path) -> Result<(), SandboxError> {
+    let help = Command::new(path)
+        .kill_on_drop(true)
         .arg("--help")
         .output()
+        .await
         .map_err(|_| SandboxError::BubblewrapUnavailable)?;
+    if !help.status.success() {
+        return Err(SandboxError::BubblewrapUnavailable);
+    }
     let help = String::from_utf8_lossy(&help.stdout);
     if !help.contains("--ro-bind-fd") || !help.contains("--bind-fd") || !help.contains("--seccomp")
     {
@@ -611,7 +671,12 @@ fn probe_bwrap(path: &Path) -> Result<(), SandboxError> {
     } else {
         "/bin/true"
     };
-    let mut command = std::process::Command::new(path);
+    let mut command = Command::new(path);
+    command
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     command.args([
         "--die-with-parent",
         "--new-session",
@@ -631,6 +696,7 @@ fn probe_bwrap(path: &Path) -> Result<(), SandboxError> {
     let status = command
         .args(["--proc", "/proc", "--dev", "/dev", "--", executable])
         .status()
+        .await
         .map_err(|_| SandboxError::BubblewrapUnavailable)?;
     if !status.success() {
         return Err(SandboxError::SandboxUnavailable);
@@ -821,20 +887,81 @@ mod tests {
                 .execute(tool, call(), CancellationToken::new())
                 .await
                 .unwrap_err();
-            assert!(
-                matches!(err, ToolError::Execution { message, .. } if message.contains("failed to start"))
-            );
+            assert!(matches!(err, ToolError::WorkerFailedToStart { message, .. }
+                    if message.contains("failed to start") && message.contains("shared libraries")));
         }
     }
 
-    #[test]
-    fn failed_namespace_probe_refuses_to_create_executor() {
+    #[tokio::test]
+    async fn empty_registry_never_discovers_or_probes_bwrap() {
         let dir = tempfile::tempdir().unwrap();
-        let config = fake_bwrap(dir.path(), "echo 'user namespace denied' >&2; exit 1");
+        let mut config = SandboxConfig::new("/usr/bin/true", vec!["/usr".into()]);
+        config.bwrap = Some(dir.path().join("absent"));
+        let executor = std::sync::Arc::new(SandboxedPythonExecutor::new(config).unwrap());
+        let registry = r_runtime_tools::ToolRegistry::new(vec![]).unwrap();
+        let scheduler = r_runtime_tools::ToolScheduler::new(registry, executor.clone(), 1).unwrap();
+        let results = scheduler
+            .execute_batch(vec![call()], CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(results[0].1, Err(ToolError::UnknownTool(_))));
+        assert!(!executor.bwrap.initialized());
+        let error = executor
+            .execute(
+                spec(dir.path(), dir.path()),
+                call(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
         assert!(matches!(
-            SandboxedPythonExecutor::new(config),
+            error, ToolError::WorkerFailedToStart { message, .. }
+                if message.contains("Install") && message.contains("bwrap")
+        ));
+    }
+
+    #[tokio::test]
+    async fn first_call_fails_closed_and_caches_namespace_denial() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fake_bwrap(
+            dir.path(),
+            "case \"$*\" in *--seccomp*) touch \"$0.executed\";; esac\necho probe >> \"$0.count\"\necho private-canary >&2\nexit 1",
+        );
+        let executor = SandboxedPythonExecutor::new(config).unwrap();
+        let count = dir.path().join("bwrap.count");
+        assert!(!count.exists());
+        for _ in 0..2 {
+            let error = executor
+                .execute(
+                    spec(dir.path(), dir.path()),
+                    call(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ToolError::WorkerFailedToStart { message, .. }
+                if message.contains("namespace permissions") && !message.contains("private-canary"))
+            );
+        }
+        assert!(matches!(
+            executor.check_sandbox().await,
             Err(SandboxError::SandboxUnavailable)
         ));
+        assert_eq!(std::fs::read_to_string(count).unwrap(), "probe\n");
+        assert!(!dir.path().join("bwrap.executed").exists());
+    }
+
+    #[tokio::test]
+    async fn concurrent_checks_share_the_successful_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fake_bwrap(dir.path(), "echo probe >> \"$0.count\"");
+        let executor = SandboxedPythonExecutor::new(config).unwrap();
+        tokio::try_join!(executor.check_sandbox(), executor.check_sandbox()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("bwrap.count")).unwrap(),
+            "probe\n"
+        );
     }
 
     #[tokio::test]
@@ -878,6 +1005,14 @@ mod tests {
         let raised = r#"{"protocol_version":1,"tool_call_id":"call","ok":false,"value":null,"error":"tool raised ValueError"}"#;
         assert!(
             matches!(run(raised, 0).await, Err(SandboxError::Worker(message)) if message == "tool raised ValueError")
+        );
+        let untrusted = r#"{"protocol_version":1,"tool_call_id":"call","ok":false,"value":null,"error":"tool raised private-canary"}"#;
+        assert!(
+            !run(untrusted, 0)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("private-canary")
         );
     }
 
@@ -1104,6 +1239,7 @@ def read_text(path):
             let mut config = python_config().unwrap();
             config.worker_module = module.into();
             let executor = SandboxedPythonExecutor::new(config).unwrap();
+            executor.check_sandbox().await.unwrap();
             let registry = ToolRegistry::new(vec![spec(package.path(), input.path())]).unwrap();
             let scheduler = ToolScheduler::new(registry, Arc::new(executor), 1).unwrap();
             let mut samples = Vec::new();

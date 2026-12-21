@@ -15,4 +15,4 @@ class ToolRegistrationError(RRuntimeError):
 
 
 class SandboxError(ToolError):
-    """The requested OS sandbox could not be applied."""
+    """Runtime.check_sandbox() could not verify the required OS isolation."""

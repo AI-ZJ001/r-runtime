@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import AsyncIterator, Iterable
 
 from .events import RunResult, RuntimeEvent
+from .errors import SandboxError
 from ._bridge import PythonModelBridge
 from .tools import PythonTool
 
@@ -120,6 +121,13 @@ class Runtime:
             model_adapter,
             provider,
         )
+
+    async def check_sandbox(self) -> None:
+        """Probe bubblewrap and namespaces once. Raise SandboxError on failure."""
+        try:
+            await self._native.check_sandbox()
+        except RuntimeError as exc:
+            raise SandboxError(str(exc)) from exc
 
     async def run(self, prompt: str) -> RunResult:
         """Run a prompt. Budget errors carry a JSON string in RuntimeError.checkpoint."""

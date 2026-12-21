@@ -126,6 +126,8 @@ pub enum RuntimeEvent {
         tool_call_id: String,
         name: String,
         duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<ToolFailure>,
     },
     RunCompleted {
         text: String,
@@ -133,6 +135,15 @@ pub enum RuntimeEvent {
     RunFailed {
         message: String,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ToolFailure {
+    /// Preserve the original model-facing categories for existing adapters.
+    #[serde(rename = "type")]
+    pub category: String,
+    pub code: String,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

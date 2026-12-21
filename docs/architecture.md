@@ -3,14 +3,14 @@
 Install a wheel matching your Linux host and CPython version, then configure
 [the model and tools](../README.md). The Python package contains the public
 facade, a private PyO3 extension and a Python worker module. Rust and Maturin
-are build dependencies. Bubblewrap and [kernel support](security.md) are
-runtime dependencies, even when constructing a runtime without tools.
+are build dependencies. Only sandboxed tool execution and explicit sandbox
+checks require bubblewrap and [kernel support](security.md).
 
 ## From prompt to answer
 
 1. `Runtime` resolves tool directories and Python installation paths and sends
-   configuration to the extension. Rust builds a registry, selects a model,
-   and probes bubblewrap. Each call to `run` or `stream` creates a fresh
+   configuration to the extension. Rust builds a registry and selects a
+   model. Each call to `run` or `stream` creates a fresh
    conversation. Set `Runtime(system_prompt="Be concise")` to prepend a
    system message to each user prompt. By default only the user prompt is sent.
    There is no persistent history.
@@ -23,7 +23,9 @@ runtime dependencies, even when constructing a runtime without tools.
    registry. Calls are serial by default. Adjacent `parallel_safe` calls may
    overlap up to `max_concurrency` (default 4). Results return in request
    order. Only opt in when simultaneous calls are safe for shared resources.
-4. Each Python call starts a fresh sandbox. A versioned JSON request on
+4. The first sandboxed call checks bubblewrap and namespace support.
+   Concurrent calls share the check. Each call starts a fresh sandbox.
+   A versioned JSON request on
    stdin identifies a module function and keyword arguments. The worker
    imports it, awaits an awaitable result if needed and returns one JSON
    frame on stdout. Python prints during invocation go to stderr.
@@ -69,6 +71,23 @@ cancellation. Applications should handle errors explicitly before releasing it.
 `model_finished` carries the turn number, end-to-end `duration_ms`, and
 `usage` when the provider reports token counts. `tool_finished` carries
 end-to-end `duration_ms` for that call. Existing event fields are unchanged.
+
+For failed calls, `tool_finished` also carries `event.data["error"]`.
+The same object reaches the model in the tool result. Its `type` remains
+`tool_timeout` or `tool_error` for existing adapters. Use `message` for
+diagnostics and `code` to distinguish outcomes.
+
+| Code | What to check |
+| --- | --- |
+| `worker_failed_to_start` | Check bubblewrap, namespace permissions, the Python interpreter and shared libraries. A crash before replying can look like a launch failure. |
+| `tool_error` | Check the schema, import roots, dependencies and tool implementation. |
+| `tool_timeout` | Reduce the requested work or review `SandboxPolicy.timeout_ms`. |
+| `tool_cancelled` | Check whether the run was cancelled before retrying side effects. |
+
+Call `await runtime.check_sandbox()` to preflight bubblewrap and namespaces.
+It raises `SandboxError` on failure. Each runtime caches the completed
+check, including failures. Recreate it after changing the environment.
+Individual mounts, seccomp setup and Python startup are checked at execution.
 
 To write Rust tracing spans to stderr, set `R_RUNTIME_TRACE=1` before creating
 the runtime. The default filter is `info`. Set `RUST_LOG` to override it, for

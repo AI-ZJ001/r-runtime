@@ -23,10 +23,12 @@ pub enum ToolError {
     InvalidCall(String),
     #[error("tool `{0}` is not registered")]
     UnknownTool(String),
-    #[error("tool `{0}` timed out")]
+    #[error("tool `{0}` timed out. Check SandboxPolicy.timeout_ms and the work requested")]
     Timeout(String),
     #[error("tool `{0}` was cancelled")]
     Cancelled(String),
+    #[error("could not launch tool `{tool}`: {message}")]
+    WorkerFailedToStart { tool: String, message: String },
     #[error("tool `{tool}` failed: {message}")]
     Execution { tool: String, message: String },
     #[error("tool task failed: {0}")]

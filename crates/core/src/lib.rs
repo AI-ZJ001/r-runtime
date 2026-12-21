@@ -7,7 +7,7 @@ use r_runtime_model::{
     ToolCall, ToolDefinition,
 };
 use r_runtime_protocol::ModelTokenUsage;
-use r_runtime_protocol::{RunResult, RuntimeConfig, RuntimeEvent};
+use r_runtime_protocol::{RunResult, RuntimeConfig, RuntimeEvent, ToolFailure};
 use r_runtime_tools::{ToolError, ToolExecutor, ToolScheduler};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -380,22 +380,27 @@ impl<E: ToolExecutor> AgentRuntime<E> {
             .execute_batch_timed(tool_calls, cancellation.child_token())
             .await?;
         for (call, result, duration_ms) in results {
-            let content = match result {
-                Ok(value) => serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned()),
-                Err(ToolError::Timeout(name)) => serde_json::json!({
-                    "error": {
-                        "type": "tool_timeout",
-                        "message": format!("tool timed out: {}", name),
-                    }
-                })
-                .to_string(),
-                Err(error) => serde_json::json!({
-                    "error": {
-                        "type": "tool_error",
-                        "message": error.to_string(),
-                    }
-                })
-                .to_string(),
+            let (content, error) = match result {
+                Ok(value) => (value.to_string(), None),
+                Err(error) => {
+                    let (category, code) = match error {
+                        ToolError::WorkerFailedToStart { .. } => {
+                            ("tool_error", "worker_failed_to_start")
+                        }
+                        ToolError::Timeout(_) => ("tool_timeout", "tool_timeout"),
+                        ToolError::Cancelled(_) => ("tool_error", "tool_cancelled"),
+                        _ => ("tool_error", "tool_error"),
+                    };
+                    let failure = ToolFailure {
+                        category: category.into(),
+                        code: code.into(),
+                        message: error.to_string(),
+                    };
+                    (
+                        serde_json::json!({"error": &failure}).to_string(),
+                        Some(failure),
+                    )
+                }
             };
             if conversation_bytes.saturating_add(content.len()) > 16 * 1024 * 1024 {
                 return Err(r_runtime_model::ModelError::Protocol(
@@ -414,6 +419,7 @@ impl<E: ToolExecutor> AgentRuntime<E> {
                     tool_call_id: call.id,
                     name: call.name,
                     duration_ms,
+                    error,
                 },
             )
             .await?;
@@ -943,12 +949,18 @@ mod tests {
         let content: Value =
             serde_json::from_str(tool_message.content.as_deref().unwrap()).unwrap();
         assert_eq!(content["error"]["type"], "tool_timeout");
-        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert_eq!(content["error"]["code"], "tool_timeout");
         assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, RuntimeEvent::ToolFinished { .. }))
+            content["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("timeout_ms")
         );
+        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert!(events.iter().any(
+            |event| matches!(event, RuntimeEvent::ToolFinished { error: Some(error), .. }
+                    if error.code == "tool_timeout")
+        ));
     }
 
     #[tokio::test]
@@ -1202,6 +1214,10 @@ mod tests {
             Some("second")
         );
         let second = checkpoint.messages[3].content.as_deref().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(second).unwrap()["error"]["code"],
+            "tool_cancelled"
+        );
         assert!(
             second.contains("tool_error") && second.contains("cancelled"),
             "{second}"

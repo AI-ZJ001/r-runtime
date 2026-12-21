@@ -4,7 +4,8 @@ Rust-owned Agent Runtime with a Python API. The first prototype runs its Agent L
 
 See [architecture and public API](docs/architecture.md), [sandbox guarantees](docs/security.md)
 and [latency measurement](docs/performance.md). Install a compatible wheel with
-`python -m pip install ./path/to/package.whl`. Linux bubblewrap is installed separately.
+`python -m pip install ./path/to/package.whl`. Install Linux bubblewrap
+separately to run sandboxed tools. Model-only runs work without it.
 
 ## Define a Python tool
 
@@ -41,7 +42,9 @@ Registration and annotation resolution run on the host.
 
 ## Development setup
 
-Requires Rust, Python 3.11+, Maturin, and Linux bubblewrap (`bwrap`). The host kernel must permit the user, PID, IPC, and network namespaces used by the sandbox. Docker is not required.
+Building requires Rust, Python 3.11+ and Maturin. For sandbox tests install
+Linux bubblewrap (`bwrap`) on a host that permits user, PID, IPC and network
+namespaces. Docker is not required.
 
 ```bash
 python -m venv .venv
@@ -163,7 +166,12 @@ model in request order. Separate runs can still overlap.
 
 Rust validates tool names, arguments, schemas, limits, and allowed roots. It builds the bubblewrap command and seccomp filter, starts the Python Worker, and manages cancellation and output bounds. The Linux kernel enforces the namespace and syscall restrictions.
 
-The first release fails when bubblewrap or the required namespaces are unavailable. The sandbox protects Python tool workers, not the Python host or model adapter. It does not use Docker and does not yet provide cgroup CPU or memory quotas.
+The first sandboxed call checks bubblewrap and namespace support and fails
+closed if either is unavailable. Use `await runtime.check_sandbox()` to
+preflight that check and catch `SandboxError` before a run. The result is
+cached per runtime. See [tool failure codes](docs/architecture.md#consuming-results)
+for stream diagnostics. Isolation covers Python tool workers only. The host
+and model adapter retain their privileges. There are no cgroup quotas.
 
 The sandbox integration test runs a real Python worker inside bubblewrap and verifies that it can read an allowed file while an outside canary remains inaccessible.
 
