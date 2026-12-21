@@ -1,0 +1,95 @@
+import json
+import os
+import builtins
+import sys
+import sysconfig
+from dataclasses import asdict
+from pathlib import Path
+from typing import AsyncIterator, Iterable
+
+from .events import RunResult, RuntimeEvent
+from ._bridge import PythonModelBridge
+from .tools import PythonTool
+
+
+class Runtime:
+    """Rust-owned Agent Runtime with a Python API."""
+
+    def __init__(
+        self,
+        *,
+        tools: Iterable[PythonTool] = (),
+        model: str | object | None = None,
+        max_turns: int = 20,
+        max_tool_calls: int = 64,
+        max_concurrency: int = 4,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> None:
+        from . import _native
+
+        model_adapter = None if model is None or isinstance(model, str) else PythonModelBridge(model)
+        if model_adapter is None and not os.environ.get("DEEPSEEK_API_KEY"):
+            raise builtins.RuntimeError("DEEPSEEK_API_KEY must be set before creating Runtime")
+        if not 1 <= max_turns <= 1000:
+            raise ValueError("max_turns must be between 1 and 1000")
+        if not 1 <= max_tool_calls <= 10_000:
+            raise ValueError("max_tool_calls must be between 1 and 10000")
+        if not 1 <= max_concurrency <= 1024:
+            raise ValueError("max_concurrency must be between 1 and 1024")
+
+        config = {
+            "model": (model if isinstance(model, str) else None)
+            or os.environ.get("DEEPSEEK_MODEL", "deepseek-flash"),
+            "max_turns": max_turns,
+            "max_tool_calls": max_tool_calls,
+            "max_concurrency": max_concurrency,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        tool_specs = [
+            {
+                "name": tool.name,
+                "import_path": tool.import_path,
+                "import_roots": [str(Path(root).resolve(strict=True)) for root in tool.import_roots],
+                "description": tool.description,
+                "input_schema": tool.input_schema,
+                "sandbox": {
+                    **asdict(tool.sandbox),
+                    "read_roots": [str(Path(root).resolve(strict=True)) for root in tool.sandbox.read_roots],
+                    "write_roots": [str(Path(root).resolve(strict=True)) for root in tool.sandbox.write_roots],
+                },
+                "parallel_safe": tool.parallel_safe,
+            }
+            for tool in tools
+        ]
+        paths = sysconfig.get_paths()
+        python_roots = {
+            str(Path(value).resolve())
+            for key, value in paths.items()
+            if key in {"stdlib", "platstdlib", "purelib", "platlib"} and Path(value).is_dir()
+        }
+        # The interpreter's own shared libraries (e.g. libpython3.so) can live outside
+        # the sysconfig dirs above for non-system installs (uv, pyenv, conda, ...).
+        # Binding the whole install root(s) covers them regardless of install layout.
+        for prefix in (sys.base_prefix, sys.prefix):
+            resolved = Path(prefix).resolve()
+            if resolved.is_dir():
+                python_roots.add(str(resolved))
+        package_root = str(Path(__file__).resolve().parent.parent)
+        python_roots.add(package_root)
+        self._native = _native.NativeRuntime(
+            json.dumps(config),
+            json.dumps(tool_specs),
+            str(Path(sys.executable).resolve()),
+            json.dumps(sorted(python_roots)),
+            model_adapter,
+        )
+
+    async def run(self, prompt: str) -> RunResult:
+        raw = await self._native.run(prompt)
+        return RunResult(**json.loads(raw))
+
+    async def stream(self, prompt: str) -> AsyncIterator[RuntimeEvent]:
+        async for raw in self._native.stream(prompt):
+            yield RuntimeEvent.from_json(raw)

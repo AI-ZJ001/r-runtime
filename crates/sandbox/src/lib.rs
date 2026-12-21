@@ -1,0 +1,863 @@
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use r_runtime_model::ToolCall;
+use r_runtime_protocol::PythonToolSpec;
+use r_runtime_tools::{ToolError, ToolExecutor};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
+const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+const SECCOMP_FD: i32 = 198;
+const FIRST_BIND_FD: i32 = 200;
+const MAX_BOUND_ROOTS: usize = 128;
+
+#[derive(Clone, Debug)]
+pub struct SandboxConfig {
+    pub python_executable: PathBuf,
+    pub python_roots: Vec<PathBuf>,
+    pub bwrap: Option<PathBuf>,
+    pub worker_module: String,
+}
+
+impl SandboxConfig {
+    pub fn new(python_executable: impl Into<PathBuf>, python_roots: Vec<PathBuf>) -> Self {
+        Self {
+            python_executable: python_executable.into(),
+            python_roots,
+            bwrap: None,
+            worker_module: "r_runtime._worker".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum SandboxError {
+    #[error("Linux bubblewrap sandbox is unsupported on this platform")]
+    UnsupportedPlatform,
+    #[error("bubblewrap is unavailable")]
+    BubblewrapUnavailable,
+    #[error("bubblewrap does not support the required FD-based mount options")]
+    BubblewrapTooOld,
+    #[error("the host cannot start the required Linux sandbox namespaces")]
+    SandboxUnavailable,
+    #[error("sandbox policy is invalid: {0}")]
+    InvalidPolicy(String),
+    #[error("required seccomp filter could not be created")]
+    SeccompUnavailable,
+    #[error("sandbox worker output exceeded its limit")]
+    OutputLimit,
+    #[error("sandbox worker did not return a valid result")]
+    InvalidResult,
+    #[error("sandbox setup failed: {0}")]
+    Setup(String),
+    #[error("sandbox worker failed: {0}")]
+    Worker(String),
+    #[error("sandbox worker was cancelled")]
+    Cancelled,
+}
+
+pub struct SandboxedPythonExecutor {
+    config: SandboxConfig,
+    bwrap: PathBuf,
+}
+
+impl SandboxedPythonExecutor {
+    pub fn new(config: SandboxConfig) -> Result<Self, SandboxError> {
+        validate_interpreter(&config.python_executable, &config.python_roots)?;
+        #[cfg(target_os = "linux")]
+        {
+            let bwrap = match &config.bwrap {
+                Some(path) => {
+                    if !path.is_absolute() || !path.is_file() {
+                        return Err(SandboxError::BubblewrapUnavailable);
+                    }
+                    path.clone()
+                }
+                None => discover_bwrap().ok_or(SandboxError::BubblewrapUnavailable)?,
+            };
+            probe_bwrap(&bwrap)?;
+            Ok(Self { config, bwrap })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = config;
+            Err(SandboxError::UnsupportedPlatform)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn execute_linux(
+        &self,
+        tool: PythonToolSpec,
+        call: ToolCall,
+        cancellation: CancellationToken,
+    ) -> Result<Value, SandboxError> {
+        use std::os::unix::process::CommandExt;
+
+        if call.arguments.len() > MAX_ARGUMENT_BYTES {
+            return Err(SandboxError::InvalidPolicy(
+                "tool arguments exceed 1 MiB".into(),
+            ));
+        }
+        let output_limit = tool.sandbox.output_limit_bytes;
+        let input = WorkerRequest {
+            protocol_version: 1,
+            run_id: Uuid::new_v4().to_string(),
+            tool_call_id: call.id.clone(),
+            tool_name: tool.name.clone(),
+            import_path: tool.import_path.clone(),
+            arguments: serde_json::from_str(&call.arguments)
+                .map_err(|_| SandboxError::InvalidPolicy("invalid tool argument JSON".into()))?,
+            cpu_time_seconds: tool.sandbox.cpu_time_seconds,
+            memory_limit_bytes: tool.sandbox.memory_limit_bytes,
+            file_size_limit_bytes: tool.sandbox.file_size_limit_bytes,
+            open_file_limit: tool.sandbox.open_file_limit,
+        };
+        let input = serde_json::to_vec(&input)
+            .map_err(|_| SandboxError::InvalidPolicy("could not encode worker request".into()))?;
+        if input.len() > MAX_ARGUMENT_BYTES {
+            return Err(SandboxError::InvalidPolicy(
+                "tool request exceeds 1 MiB".into(),
+            ));
+        }
+        let paths = resolve_paths(&self.config, &tool)?;
+        let mut bind_files = Vec::with_capacity(paths.mounts.len());
+        let mut bind_fds = Vec::with_capacity(paths.mounts.len());
+        for (root, _) in &paths.mounts {
+            let file = pin_directory(root)?;
+            bind_fds.push(std::os::fd::AsRawFd::as_raw_fd(&file));
+            bind_files.push(file);
+        }
+        let filter = seccomp_program().ok_or(SandboxError::SeccompUnavailable)?;
+        let filter_file = seccomp_file(&filter)?;
+        let filter_fd = std::os::fd::AsRawFd::as_raw_fd(&filter_file);
+        let mut command = Command::new(&self.bwrap);
+        command.kill_on_drop(true);
+        command
+            .arg("--die-with-parent")
+            .arg("--new-session")
+            .arg("--unshare-user")
+            .arg("--unshare-pid")
+            .arg("--unshare-ipc")
+            .arg("--unshare-net")
+            .arg("--clearenv")
+            .arg("--ro-bind")
+            .arg("/usr")
+            .arg("/usr");
+        for system_path in ["/bin", "/sbin", "/lib", "/lib64"] {
+            if Path::new(system_path).exists() {
+                command.arg("--ro-bind").arg(system_path).arg(system_path);
+            }
+        }
+        command
+            .arg("--dir")
+            .arg("/etc")
+            .arg("--ro-bind-try")
+            .arg("/etc/ld.so.cache")
+            .arg("/etc/ld.so.cache")
+            .arg("--proc")
+            .arg("/proc")
+            .arg("--dev")
+            .arg("/dev")
+            .arg("--tmpfs")
+            .arg("/tmp")
+            .arg("--setenv")
+            .arg("HOME")
+            .arg("/tmp")
+            .arg("--setenv")
+            .arg("PATH")
+            .arg("/usr/bin:/bin")
+            .arg("--setenv")
+            .arg("PYTHONNOUSERSITE")
+            .arg("1")
+            .arg("--setenv")
+            .arg("PYTHONPATH")
+            .arg(paths.python_path.join(":"))
+            .arg("--seccomp")
+            .arg(SECCOMP_FD.to_string());
+
+        for (index, (root, writable)) in paths.mounts.iter().enumerate() {
+            let fd = FIRST_BIND_FD + index as i32;
+            command
+                .arg(if *writable {
+                    "--bind-fd"
+                } else {
+                    "--ro-bind-fd"
+                })
+                .arg(fd.to_string())
+                .arg(&root.path);
+        }
+        command
+            .arg("--chdir")
+            .arg(&paths.working_dir)
+            .arg("--")
+            .arg(&paths.python_executable)
+            .arg("-m")
+            .arg(&self.config.worker_module);
+
+        // Duplicate only the pinned root and seccomp descriptors across exec.
+        let bind_base = FIRST_BIND_FD;
+        unsafe {
+            command.as_std_mut().pre_exec(move || {
+                if libc::dup2(filter_fd, SECCOMP_FD) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for (index, source_fd) in bind_fds.iter().enumerate() {
+                    let target_fd = bind_base + index as i32;
+                    if *source_fd != target_fd && libc::dup2(*source_fd, target_fd) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|_| SandboxError::Setup("could not start bubblewrap".into()))?;
+        drop(filter_file);
+        drop(bind_files);
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| SandboxError::Setup("worker stdin was unavailable".into()))?;
+        stdin
+            .write_all(&input)
+            .await
+            .map_err(|_| SandboxError::Setup("could not write worker request".into()))?;
+        stdin
+            .shutdown()
+            .await
+            .map_err(|_| SandboxError::Setup("could not close worker input".into()))?;
+        drop(stdin);
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| SandboxError::Setup("worker stdout was unavailable".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| SandboxError::Setup("worker stderr was unavailable".into()))?;
+        let stdout_task = tokio::spawn(read_limited(stdout, output_limit.min(MAX_RESULT_BYTES)));
+        let stderr_task = tokio::spawn(read_limited(stderr, MAX_STDERR_BYTES));
+
+        let status = tokio::select! {
+            _ = cancellation.cancelled() => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(SandboxError::Cancelled);
+            }
+            status = child.wait() => status.map_err(|_| SandboxError::Worker("failed waiting for worker".into()))?,
+        };
+        let (stdout_bytes, stdout_overflow) = stdout_task
+            .await
+            .map_err(|_| SandboxError::Worker("failed reading worker output".into()))?;
+        let (_stderr_bytes, stderr_overflow) = stderr_task
+            .await
+            .map_err(|_| SandboxError::Worker("failed reading worker diagnostics".into()))?;
+        if stdout_overflow || stderr_overflow {
+            return Err(SandboxError::OutputLimit);
+        }
+        if !status.success() {
+            return Err(SandboxError::Worker(format!(
+                "worker exited with status {}",
+                status
+                    .code()
+                    .map_or_else(|| "signal".into(), |code| code.to_string())
+            )));
+        }
+        let response: WorkerResponse =
+            serde_json::from_slice(&stdout_bytes).map_err(|_| SandboxError::InvalidResult)?;
+        if response.protocol_version != 1 || response.tool_call_id != call.id {
+            return Err(SandboxError::InvalidResult);
+        }
+        if !response.ok {
+            return Err(SandboxError::Worker(
+                response.error.unwrap_or_else(|| "tool failed".into()),
+            ));
+        }
+        response.value.ok_or(SandboxError::InvalidResult)
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for SandboxedPythonExecutor {
+    async fn execute(
+        &self,
+        tool: PythonToolSpec,
+        call: ToolCall,
+        cancellation: CancellationToken,
+    ) -> Result<Value, ToolError> {
+        #[cfg(target_os = "linux")]
+        {
+            return self
+                .execute_linux(tool.clone(), call, cancellation)
+                .await
+                .map_err(|err| match err {
+                    SandboxError::Cancelled => ToolError::Cancelled(tool.name),
+                    SandboxError::OutputLimit => ToolError::Execution {
+                        tool: tool.name,
+                        message: "tool output exceeded its limit".into(),
+                    },
+                    SandboxError::Worker(message) => ToolError::Execution {
+                        tool: tool.name,
+                        message,
+                    },
+                    other => ToolError::Execution {
+                        tool: tool.name,
+                        message: other.to_string(),
+                    },
+                });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (tool, call, cancellation);
+            Err(ToolError::Execution {
+                tool: "unknown".into(),
+                message: SandboxError::UnsupportedPlatform.to_string(),
+            })
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WorkerRequest {
+    protocol_version: u32,
+    run_id: String,
+    tool_call_id: String,
+    tool_name: String,
+    import_path: String,
+    arguments: Value,
+    cpu_time_seconds: u64,
+    memory_limit_bytes: u64,
+    file_size_limit_bytes: u64,
+    open_file_limit: u64,
+}
+
+#[derive(Deserialize)]
+struct WorkerResponse {
+    protocol_version: u32,
+    tool_call_id: String,
+    ok: bool,
+    #[serde(default)]
+    value: Option<Value>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+struct ResolvedPaths {
+    python_executable: PathBuf,
+    mounts: Vec<(CanonicalRoot, bool)>,
+    working_dir: PathBuf,
+    python_path: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+struct CanonicalRoot {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_paths(
+    config: &SandboxConfig,
+    tool: &PythonToolSpec,
+) -> Result<ResolvedPaths, SandboxError> {
+    let python_executable = config
+        .python_executable
+        .canonicalize()
+        .map_err(|_| SandboxError::InvalidPolicy("Python executable was not found".into()))?;
+    let runtime_roots = canonical_roots(&config.python_roots, "Python runtime")?;
+    if runtime_roots.is_empty() {
+        return Err(SandboxError::InvalidPolicy(
+            "Python runtime roots must be explicitly configured".into(),
+        ));
+    }
+    let import_roots = canonical_string_roots(&tool.import_roots, "tool import")?;
+    if import_roots.is_empty() {
+        return Err(SandboxError::InvalidPolicy(
+            "Python tool import_roots must be explicitly configured".into(),
+        ));
+    }
+    let read_roots = canonical_string_roots(&tool.sandbox.read_roots, "read")?;
+    let write_roots = canonical_string_roots(&tool.sandbox.write_roots, "write")?;
+    if runtime_roots.len() + import_roots.len() + read_roots.len() + write_roots.len()
+        > MAX_BOUND_ROOTS
+    {
+        return Err(SandboxError::InvalidPolicy(
+            "too many filesystem roots".into(),
+        ));
+    }
+    for write_root in &write_roots {
+        if runtime_roots
+            .iter()
+            .chain(import_roots.iter())
+            .any(|protected| {
+                write_root.path.starts_with(&protected.path)
+                    || protected.path.starts_with(&write_root.path)
+            })
+        {
+            return Err(SandboxError::InvalidPolicy(
+                "write roots cannot overlap Python runtime or tool source roots".into(),
+            ));
+        }
+    }
+    if write_roots
+        .iter()
+        .any(|write| read_roots.iter().any(|read| read.path == write.path))
+    {
+        return Err(SandboxError::InvalidPolicy(
+            "a filesystem root cannot be both read-only and writable".into(),
+        ));
+    }
+    let mut mount_map = std::collections::BTreeMap::<PathBuf, (CanonicalRoot, bool)>::new();
+    for root in runtime_roots
+        .iter()
+        .chain(import_roots.iter())
+        .chain(read_roots.iter())
+    {
+        mount_map.insert(root.path.clone(), (root.clone(), false));
+    }
+    for root in &write_roots {
+        mount_map.insert(root.path.clone(), (root.clone(), true));
+    }
+    let mut mounts = mount_map.into_values().collect::<Vec<_>>();
+    mounts.sort_by_key(|(root, _)| root.path.components().count());
+    let working_dir = write_roots
+        .first()
+        .or_else(|| read_roots.first())
+        .map(|root| root.path.clone())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let mut python_path = Vec::new();
+    for root in runtime_roots.iter().chain(import_roots.iter()) {
+        python_path.push(root.path.to_string_lossy().into_owned());
+    }
+    python_path.dedup();
+    Ok(ResolvedPaths {
+        python_executable,
+        mounts,
+        working_dir,
+        python_path,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn pin_directory(root: &CanonicalRoot) -> Result<std::fs::File, SandboxError> {
+    use std::ffi::CString;
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    };
+
+    let mut file = std::fs::File::open("/")
+        .map_err(|_| SandboxError::InvalidPolicy("could not pin filesystem root".into()))?;
+    for component in root.path.components() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        let name = CString::new(name.as_bytes())
+            .map_err(|_| SandboxError::InvalidPolicy("invalid filesystem root".into()))?;
+        let descriptor = unsafe {
+            libc::openat(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if descriptor < 0 {
+            return Err(SandboxError::InvalidPolicy(
+                "filesystem root changed before launch".into(),
+            ));
+        }
+        file = unsafe { std::fs::File::from_raw_fd(descriptor) };
+    }
+    let actual = file
+        .metadata()
+        .map_err(|_| SandboxError::InvalidPolicy("could not inspect filesystem root".into()))?;
+    if !actual.is_dir() || actual.dev() != root.device || actual.ino() != root.inode {
+        return Err(SandboxError::InvalidPolicy(
+            "filesystem root changed during sandbox setup".into(),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn canonical_string_roots(
+    roots: &[String],
+    label: &str,
+) -> Result<Vec<CanonicalRoot>, SandboxError> {
+    let paths = roots.iter().map(PathBuf::from).collect::<Vec<_>>();
+    canonical_roots(&paths, label)
+}
+
+#[cfg(target_os = "linux")]
+fn canonical_roots(roots: &[PathBuf], label: &str) -> Result<Vec<CanonicalRoot>, SandboxError> {
+    use std::os::unix::fs::MetadataExt;
+    let mut result = Vec::new();
+    for path in roots {
+        if !path.is_absolute() {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "{label} root must be absolute"
+            )));
+        }
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| SandboxError::InvalidPolicy(format!("{label} root does not exist")))?;
+        let metadata = std::fs::metadata(&canonical)
+            .map_err(|_| SandboxError::InvalidPolicy(format!("{label} root does not exist")))?;
+        if !metadata.is_dir() || is_forbidden_root(&canonical) {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "{label} root is not allowed"
+            )));
+        }
+        if !result
+            .iter()
+            .any(|root: &CanonicalRoot| root.path == canonical)
+        {
+            result.push(CanonicalRoot {
+                path: canonical,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            });
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "linux")]
+fn is_forbidden_root(path: &Path) -> bool {
+    path == Path::new("/")
+        || path == Path::new("/home")
+        || path == Path::new("/root")
+        || path == Path::new("/etc")
+        || path == Path::new("/proc")
+        || path == Path::new("/sys")
+        || path == Path::new("/dev")
+        || path == Path::new("/run")
+}
+
+fn validate_interpreter(executable: &Path, roots: &[PathBuf]) -> Result<(), SandboxError> {
+    if !executable.is_absolute() || !executable.is_file() {
+        return Err(SandboxError::InvalidPolicy(
+            "Python executable must be an absolute file".into(),
+        ));
+    }
+    for root in roots {
+        if !root.is_absolute() {
+            return Err(SandboxError::InvalidPolicy(
+                "Python roots must be absolute".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn discover_bwrap() -> Option<PathBuf> {
+    ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bwrap(path: &Path) -> Result<(), SandboxError> {
+    let help = std::process::Command::new(path)
+        .arg("--help")
+        .output()
+        .map_err(|_| SandboxError::BubblewrapUnavailable)?;
+    let help = String::from_utf8_lossy(&help.stdout);
+    if !help.contains("--ro-bind-fd") || !help.contains("--bind-fd") || !help.contains("--seccomp")
+    {
+        return Err(SandboxError::BubblewrapTooOld);
+    }
+    let executable = if Path::new("/usr/bin/true").is_file() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    };
+    let mut command = std::process::Command::new(path);
+    command.args([
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-net",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+    ]);
+    for system_path in ["/bin", "/sbin", "/lib", "/lib64"] {
+        if Path::new(system_path).exists() {
+            command.arg("--ro-bind").arg(system_path).arg(system_path);
+        }
+    }
+    let status = command
+        .args(["--proc", "/proc", "--dev", "/dev", "--", executable])
+        .status()
+        .map_err(|_| SandboxError::BubblewrapUnavailable)?;
+    if !status.success() {
+        return Err(SandboxError::SandboxUnavailable);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn seccomp_program() -> Option<seccompiler::BpfProgram> {
+    use seccompiler::{
+        SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
+    };
+    use std::collections::BTreeMap;
+    use std::convert::TryInto;
+
+    let blocked = [
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_pivot_root,
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_ptrace,
+        libc::SYS_bpf,
+        libc::SYS_keyctl,
+        libc::SYS_perf_event_open,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_userfaultfd,
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+    ];
+    let mut rules = blocked
+        .into_iter()
+        .map(|nr| (nr as i64, vec![]))
+        .collect::<BTreeMap<_, _>>();
+    let socket_families = [libc::AF_INET, libc::AF_INET6, libc::AF_PACKET];
+    let socket_rules = socket_families
+        .into_iter()
+        .map(|family| {
+            SeccompRule::new(vec![SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                family as u64,
+            )?])
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    rules.insert(libc::SYS_socket as i64, socket_rules);
+    SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        std::env::consts::ARCH.try_into().ok()?,
+    )
+    .ok()?
+    .try_into()
+    .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn seccomp_file(program: &[seccompiler::sock_filter]) -> Result<std::fs::File, SandboxError> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = tempfile::tempfile().map_err(|_| SandboxError::SeccompUnavailable)?;
+    for instruction in program {
+        file.write_all(&instruction.code.to_ne_bytes())
+            .and_then(|_| file.write_all(&[instruction.jt, instruction.jf]))
+            .and_then(|_| file.write_all(&instruction.k.to_ne_bytes()))
+            .map_err(|_| SandboxError::SeccompUnavailable)?;
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| SandboxError::SeccompUnavailable)?;
+    Ok(file)
+}
+
+async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+    let mut output = Vec::with_capacity(limit.min(64 * 1024));
+    let mut scratch = [0_u8; 8192];
+    let mut exceeded = false;
+    loop {
+        match reader.read(&mut scratch).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                let remaining = limit.saturating_sub(output.len());
+                let keep = remaining.min(count);
+                output.extend_from_slice(&scratch[..keep]);
+                exceeded |= keep < count;
+            }
+        }
+    }
+    (output, exceeded)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use r_runtime_protocol::{NetworkPolicy, SandboxPolicy};
+    use std::process::Command as StdCommand;
+
+    fn python_config() -> Option<SandboxConfig> {
+        let output = StdCommand::new("python3")
+            .args([
+                "-c",
+                "import json,sys,sysconfig; p=sysconfig.get_paths(); print(json.dumps({'exe':sys.executable,'roots':[p[k] for k in ('stdlib','platstdlib','purelib','platlib')]}))",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let value: Value = serde_json::from_slice(&output.stdout).ok()?;
+        let executable = PathBuf::from(value["exe"].as_str()?);
+        let roots = value["roots"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+            .collect();
+        let mut config = SandboxConfig::new(executable, roots);
+        config.python_roots.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../python")
+                .canonicalize()
+                .ok()?,
+        );
+        Some(config)
+    }
+
+    fn spec(import_root: &Path, read_root: &Path) -> PythonToolSpec {
+        PythonToolSpec {
+            name: "read_text".into(),
+            import_path: "runtime_fixture:read_text".into(),
+            import_roots: vec![import_root.to_string_lossy().into_owned()],
+            description: "read an explicitly permitted file".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            sandbox: SandboxPolicy {
+                read_roots: vec![read_root.to_string_lossy().into_owned()],
+                network: NetworkPolicy::Deny,
+                ..SandboxPolicy::default()
+            },
+            parallel_safe: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_reads_only_an_explicitly_bound_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("package");
+        let allowed = temp.path().join("allowed");
+        let secret = temp.path().join("secret");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(
+            package.join("runtime_fixture.py"),
+            "from pathlib import Path\nimport socket, subprocess, sys\ndef read_text(path): return Path(path).read_text()\ndef try_network():\n try:\n  with socket.create_connection(('1.1.1.1', 80), timeout=0.5): return False\n except OSError: return True\ndef child_can_read(path):\n p = subprocess.run([sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).read_text()', path], capture_output=True)\n return p.returncode == 0\n",
+        )
+        .unwrap();
+        let allowed_file = allowed.join("readme.txt");
+        let hidden_file = secret.join("canary.txt");
+        std::fs::write(&allowed_file, "allowed").unwrap();
+        std::fs::write(&hidden_file, "do not expose").unwrap();
+
+        let Some(config) = python_config() else {
+            panic!("Linux sandbox test requires python3 and sysconfig paths");
+        };
+        let executor = SandboxedPythonExecutor::new(config).unwrap();
+        let tool = spec(&package, &allowed);
+        let result = executor
+            .execute(
+                tool.clone(),
+                ToolCall {
+                    id: "call_read".into(),
+                    name: "read_text".into(),
+                    arguments: serde_json::json!({"path": allowed_file}).to_string(),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, Value::String("allowed".into()));
+
+        let denied = executor
+            .execute(
+                tool,
+                ToolCall {
+                    id: "call_denied".into(),
+                    name: "read_text".into(),
+                    arguments: serde_json::json!({"path": hidden_file}).to_string(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(denied, Err(ToolError::Execution { .. })));
+
+        let child_tool = PythonToolSpec {
+            name: "child_can_read".into(),
+            import_path: "runtime_fixture:child_can_read".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            ..spec(&package, &allowed)
+        };
+        let child_result = executor
+            .execute(
+                child_tool,
+                ToolCall {
+                    id: "call_child".into(),
+                    name: "child_can_read".into(),
+                    arguments: serde_json::json!({"path": hidden_file}).to_string(),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(child_result, Value::Bool(false));
+
+        let network_tool = PythonToolSpec {
+            name: "try_network".into(),
+            import_path: "runtime_fixture:try_network".into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            ..spec(&package, &allowed)
+        };
+        let network_result = executor
+            .execute(
+                network_tool,
+                ToolCall {
+                    id: "call_network".into(),
+                    name: "try_network".into(),
+                    arguments: "{}".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(network_result, Value::Bool(true));
+    }
+}

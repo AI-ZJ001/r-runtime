@@ -1,0 +1,23 @@
+[package]
+name = "r-runtime-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+async-stream = "0.3"
+async-trait.workspace = true
+pyo3 = { version = "0.29", features = ["extension-module"] }
+pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
+r-runtime-core = { path = "../core" }
+r-runtime-model = { path = "../model" }
+r-runtime-protocol = { path = "../protocol" }
+r-runtime-sandbox = { path = "../sandbox" }
+r-runtime-tools = { path = "../tools" }
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

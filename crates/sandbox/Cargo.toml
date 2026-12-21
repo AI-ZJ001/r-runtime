@@ -1,0 +1,22 @@
+[package]
+name = "r-runtime-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+r-runtime-model = { path = "../model" }
+r-runtime-protocol = { path = "../protocol" }
+r-runtime-tools = { path = "../tools" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+seccompiler = "0.5"
