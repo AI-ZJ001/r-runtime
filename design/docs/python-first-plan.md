@@ -3,7 +3,7 @@
 - 版本：v1.1
 - 日期：2026-12-21
 - 负责：架构（Claude）、实现（Codex）、测试（CodeBuddy）
-- 状态：P0–P5 实现及本地验证已完成（2026-12-21）。P1–P4 已独立验收。P5 独立验收、远程 manylinux_2_28 工作流和 CI 基准记录待补充。
+- 状态：P0–P5 实现及本地验证已完成（2026-12-21）。P1–P5 已独立验收。远程 manylinux_2_28 工作流和 CI 基准记录待补充。
 
 ## 1. 背景与目标
 
@@ -183,8 +183,8 @@ Rust 内核（语言中立 crate）
 | P3.2 | 已验证 | `9516302db6b79b8441fb8a9dfeaa61d161743775`；独立验收测试 `635e506dbdb27fcf7016b32aea3028aabec260b6` | 独立验收：审查 README、`docs/security.md`、`docs/architecture.md`：三来源对照表、HostTool 未沙箱与显式信任、与沙箱工具/MCP 对比、从 `@tool`/`PythonTool` 迁移指引及“失败不降级到宿主”均明确 | D2/D8 兼容性审查与宿主权限、取消限制说明 |
 | P4.1 | 已验证 | `884a4d54cf31192597535f3aa0aee4840eca8279`；独立验收测试 `2166b16a63e246bfbfccd814e47c26aed1e79c02` | 独立验收：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 无警告；`cargo test --workspace` 65 通过、1 忽略；`maturin develop --locked` 成功；Python 单测 43 通过、集成 35 通过；`cargo test -p r-runtime-sandbox --lib` 连续 5 次各 15 通过、1 忽略；`reaps_worker` 两项连续 10 次通过 | 真实 bwrap 验证嵌套挂载、符号链接、写白名单、取消与超时后进程树 1 秒内消失、畸形帧、超限、崩溃与脱敏。补充成功响应携带非空 error 字段拒绝用例；响应校验拒绝未知字段、非对象/数组帧、错误响应非空 value、截断与尾随文档，失败保持关闭且无诊断泄漏 |
 | P4.2 | 已验证（本地复现，CI 基准待记录） | `e2a9a20e0cee948ee443b7bee92f233a531ec180` | 独立验收：`cargo test --locked --release -p r-runtime-sandbox sandbox_latency -- --ignored --nocapture` 通过，各组 100 个样本；本次实测 p50/p95（ms）为启动 16.79/19.65、完整调用（已缓存探测）73.76/75.65、首次完整调用 78.84/82.09，与文档记录一致 | `docs/performance.md` 环境、计时范围、5 次预热丢弃、nearest-rank p50/p95 与测试实现一致；每次调用使用新进程；`.github/workflows/linux.yml` 的 `test` 作业包含该命令，CI 运行记录待分支发布后补充 |
-| P5.1 | 已完成（本地） | `a788b60da613c9ac2e55ffd0bf4e27fdc85c1c30` | 两种构建各用同一份 cp311-abi3 wheel 在 CPython 3.11.18 和 3.14.4 离线安装，四次均输出 42，集成各 36 通过 | CI 增加双版本安装与真实沙箱集成、基准归档。补充 worker 环境隔离测试 |
-| P5.2 | 已完成（本地） | `8da95e323eec4eedd7f8af6c35b3ec745c68ab48` | README 中 5 个 Python 代码块语法通过，前两个与示例逐字一致；架构文档导出表与 `r_runtime.__all__` 的 16 项一致，README 和 docs 的本地链接及锚点已核对 | 保持现有 Python API；`Runtime` 是运行入口。README 随 wheel 写入 METADATA |
+| P5.1 | 已验证（本地） | `a788b60da613c9ac2e55ffd0bf4e27fdc85c1c30` | 两种构建各用同一份 cp311-abi3 wheel 在 CPython 3.11.18 和 3.14.4 离线安装，四次均输出 42，集成各 36 通过 | CI 增加双版本安装与真实沙箱集成、基准归档。补充 worker 环境隔离测试 |
+| P5.2 | 已验证（本地） | `8da95e323eec4eedd7f8af6c35b3ec745c68ab48` | README 中 5 个 Python 代码块语法通过，前两个与示例逐字一致；架构文档导出表与 `r_runtime.__all__` 的 16 项一致，README 和 docs 的本地链接及锚点已核对 | 保持现有 Python API；`Runtime` 是运行入口。README 随 wheel 写入 METADATA |
 
 #### P5 本地验证（Codex，2026-12-21）
 
@@ -265,6 +265,8 @@ done
   发布前需由凭据所有者处理撤销或轮换并评估历史清理。本次未使用真实密钥。
   当前跟踪文件的密钥模式检查未发现匹配。worker 环境隔离不保护授权目录内的文件。
 - §5.1 对应 R1–R8 均有本地实现、测试和文档证据。P5 未修改公开 API 或放宽沙箱权限。
+
+独立验收记录（CodeBuddy，2026-12-21）：审查 P5 提交 `a788b60`（P5.1）、`8da95e3`（P5.2）与 `9570772`（方案台账）；未发现实现缺陷、需求偏差或测试覆盖缺口，无需新增测试提交。独立复测命令与结果：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 无警告；`cargo test --workspace` 65 通过、1 忽略（性能基准，各套件 core 15、mcp 3+9、model 14、runtime 1、sandbox 15+1 忽略、tools 6+2）；`maturin develop --locked` 成功；仓库虚拟环境 `python -m unittest discover -s tests/python -v` 43 通过；`python -m unittest discover -s tests/integration -v` 36 通过（真实 bwrap 与本地 MCP fixture）；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` 在系统 CPython 3.14.4 无本机编译扩展时 43 通过；`cargo test --locked --release -p r-runtime-sandbox sandbox_latency -- --ignored --nocapture` 1 通过（本次本机 startup p50/p95 16.70/17.62 ms、full-cached-probe 69.12/71.25 ms、full-first-call 74.01/79.68 ms，与 `docs/performance.md` 记录一致于方法而非固定数值）。P5.1 独立构建与安装：`maturin build --locked` 与 `maturin build --locked --release -i python3.11` 均生成 `r_runtime-0.1.0-cp311-abi3-manylinux_2_39_x86_64.whl`，wheel 含 `r_runtime/_native.abi3.so`、`_worker.py`、`Tag: cp311-abi3-manylinux_2_39_x86_64`、`Requires-Python: >=3.11` 及 README 元数据；两份同一 wheel 分别在干净临时目录用 `uv` 创建 CPython 3.11.18 与 3.14.4 虚拟环境（PATH 仅含 `$HOME/.local/bin:/usr/bin:/bin`，确认无 `cargo`/`rustc`、无 `Cargo.toml` 与源码包），经 `--no-index --no-deps` 离线安装后 `tests/integration/test_layout.py`、`test_context.py` 2 项、`examples/quickstart.py` 输出 42 与完整集成 36 项均通过（dev/release × 3.11/3.14 四组全通过）。工作流静态核对：wheel 作业在 3.11 以 manylinux_2_28 x86_64 构建并校验 cp311-abi3 文件名；model-only 作业在 3.11/3.14 离线安装运行；installed 自托管作业在 3.11/3.14 离线装同一 wheel、检查无源码/Rust 并运行布局、quickstart 与集成测试；test 作业含 fmt、clippy、test、基准归档与 Python 单测。远程 GitHub Actions 未执行，manylinux_2_28、conda/pyenv 布局与 CI 基准记录仍待分支发布后按 `docs/performance.md` 补录。P5.2 独立核对：README 5 个 Python 代码块语法通过，前两个与 `examples/my_tools.py`、`examples/quickstart.py` 逐字一致；README 与 docs 本地链接及锚点无缺失；`r_runtime.__all__` 16 项导出与 `docs/architecture.md` 导出表、兼容审查记录一致；示例无密钥或硬编码凭据，跟踪文件密钥模式扫描无匹配；P0.3 在 `57cf865` 的 43 个 Rust 测试属性（42 通过、1 忽略）及 28 个 Python 测试与台账记录一致；P0–P5 所引用提交均存在，R1–R8 追溯行中的代码路径、命名测试与文档锚点均有实际证据。`tests/python/my_test.py` 经 `git check-ignore` 确认被忽略、`git cat-file -e HEAD:tests/python/my_test.py` 返回 128 不在 HEAD，`a788b60` 已移出跟踪；历史提交仍保留旧脚本内容，凭据撤销/轮换与历史清理留待所有者发布前处理（本次未读取或输出其内容）。其余风险与边界：`CLAUDE.md` 第 56 行仍写“No CI is configured on `main` yet”，与现有 `.github/workflows/linux.yml` 过时，已报告协调者未改动；本次未修改实现代码或公开 API。
 
 #### P4 本地验证（Codex，2026-12-21，Linux，Rust 测试与性能基准使用系统 CPython 3.14.4，Python 测试使用仓库虚拟环境 CPython 3.11.18）：
 
