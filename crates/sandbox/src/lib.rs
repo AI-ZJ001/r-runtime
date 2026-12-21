@@ -304,10 +304,10 @@ impl SandboxedPythonExecutor {
         );
         let (stdout_bytes, stdout_overflow) = stdout_task
             .await
-            .map_err(|_| SandboxError::Worker("failed reading worker output".into()))?;
+            .map_err(|_| SandboxError::Worker("failed reading worker output".into()))??;
         let (_stderr_bytes, stderr_overflow) = stderr_task
             .await
-            .map_err(|_| SandboxError::Worker("failed reading worker diagnostics".into()))?;
+            .map_err(|_| SandboxError::Worker("failed reading worker diagnostics".into()))??;
         if stdout_overflow || stderr_overflow {
             return Err(SandboxError::OutputLimit);
         }
@@ -323,6 +323,10 @@ impl SandboxedPythonExecutor {
             )));
         }
         write_result.map_err(|_| SandboxError::Setup("could not write worker request".into()))?;
+        // Serde can also deserialize a struct from a positional array.
+        if !stdout_bytes.trim_ascii_start().starts_with(b"{") {
+            return Err(SandboxError::InvalidResult);
+        }
         let response: WorkerResponse =
             serde_json::from_slice(&stdout_bytes).map_err(|_| SandboxError::InvalidResult)?;
         if response.protocol_version != 1 || response.tool_call_id != call.id {
@@ -330,7 +334,9 @@ impl SandboxedPythonExecutor {
         }
         match (response.ok, response.error) {
             (true, None) => Ok(response.value),
-            (false, Some(error)) => Err(SandboxError::Worker(safe_worker_error(&error).into())),
+            (false, Some(error)) if response.value.is_null() => {
+                Err(SandboxError::Worker(safe_worker_error(&error).into()))
+            }
             _ => Err(SandboxError::InvalidResult),
         }
     }
@@ -422,6 +428,7 @@ struct WorkerRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkerResponse {
     protocol_version: u32,
     tool_call_id: String,
@@ -779,13 +786,17 @@ fn seccomp_file(program: &[seccompiler::sock_filter]) -> Result<std::fs::File, S
     Ok(file)
 }
 
-async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+async fn read_limited<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), SandboxError> {
     let mut output = Vec::with_capacity(limit.min(64 * 1024));
     let mut scratch = [0_u8; 8192];
     let mut exceeded = false;
     loop {
         match reader.read(&mut scratch).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(_) => return Err(SandboxError::InvalidResult),
             Ok(count) => {
                 let remaining = limit.saturating_sub(output.len());
                 let keep = remaining.min(count);
@@ -794,7 +805,7 @@ async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (Vec
             }
         }
     }
-    (output, exceeded)
+    Ok((output, exceeded))
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -802,6 +813,43 @@ mod tests {
     use super::*;
     use r_runtime_protocol::SandboxPolicy;
     use std::process::Command as StdCommand;
+
+    mod security;
+
+    fn worker_tree(direct: usize) -> Vec<String> {
+        use std::fs;
+        // This current-thread runtime owns only our bwrap children. Track host PIDs
+        // through their namespace helpers down to the Python workers.
+        let children = fs::read_to_string("/proc/thread-self/children").unwrap();
+        let mut pids: Vec<_> = children.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(pids.len(), direct);
+        let mut index = 0;
+        while index < pids.len() {
+            let pid = &pids[index];
+            let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+            pids.extend(children.split_whitespace().map(str::to_owned));
+            index += 1;
+        }
+        pids
+    }
+
+    async fn assert_reaped(pids: &[String]) {
+        use tokio::time::{Duration, sleep, timeout};
+        // A bwrap namespace helper can briefly be a zombie owned by the
+        // host subreaper. Require every descendant to disappear as well.
+        let mut descendants = pids.to_vec();
+        timeout(Duration::from_secs(1), async {
+            loop {
+                descendants.retain(|pid| Path::new(&format!("/proc/{pid}")).try_exists().unwrap());
+                if descendants.is_empty() {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("unreaped descendant PIDs {descendants:?}"));
+    }
 
     fn python_config() -> Option<SandboxConfig> {
         let output = StdCommand::new("python3")
@@ -855,12 +903,17 @@ mod tests {
     }
 
     fn fake_bwrap(dir: &Path, script: &str) -> SandboxConfig {
-        use std::os::unix::fs::PermissionsExt;
+        // A concurrent fork can inherit a writer until exec, causing ETXTBSY
+        // if we execute a freshly written file. Only vary the sourced data.
         let path = dir.join("bwrap");
-        std::fs::write(&path, format!(
-            "#!/bin/sh\nif [ \"$1\" = --help ]; then echo --ro-bind-fd --bind-fd --seccomp; exit 0; fi\n{script}\n"
-        )).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !path.exists() {
+            std::os::unix::fs::symlink(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-bwrap.sh"),
+                &path,
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("bwrap.script"), script).unwrap();
         let mut config = SandboxConfig::new("/usr/bin/true", vec!["/usr".into()]);
         config.bwrap = Some(path);
         config
@@ -929,7 +982,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = fake_bwrap(
             dir.path(),
-            "case \"$*\" in *--seccomp*) touch \"$0.executed\";; esac\necho probe >> \"$0.count\"\necho private-canary >&2\nexit 1",
+            "case \"$*\" in *--seccomp*) touch \"$0.executed\";; *--unshare-user*) echo probe >> \"$0.count\";; esac\necho private-canary >&2\nexit 1",
         );
         let executor = SandboxedPythonExecutor::new(config).unwrap();
         let count = dir.path().join("bwrap.count");
@@ -996,10 +1049,11 @@ mod tests {
             r#"{"protocol_version":1,"ok":true,"value":1}"#,
             r#"{"protocol_version":1,"tool_call_id":"call","ok":false,"value":null}"#,
         ] {
-            assert!(matches!(
-                run(frame, 0).await,
-                Err(SandboxError::InvalidResult)
-            ));
+            let result = run(frame, 0).await;
+            assert!(
+                matches!(result, Err(SandboxError::InvalidResult)),
+                "{result:?}"
+            );
         }
         let success = r#"{"protocol_version":1,"tool_call_id":"call","ok":true,"value":null}"#;
         assert_eq!(run(success, 0).await.unwrap(), Value::Null);
@@ -1174,19 +1228,7 @@ def read_text(path):
             while !(0..3).all(|i| ready.path().join(i.to_string()).exists()) {
                 sleep(Duration::from_millis(10)).await;
             }
-            // This current-thread runtime owns only our bwrap children. Track host PIDs
-            // through their namespace helpers down to the Python workers.
-            let children = fs::read_to_string("/proc/thread-self/children").unwrap();
-            let mut pids: Vec<_> = children.split_whitespace().map(str::to_owned).collect();
-            assert_eq!(pids.len(), 3);
-            let mut index = 0;
-            while index < pids.len() {
-                let pid = &pids[index];
-                let children =
-                    fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
-                pids.extend(children.split_whitespace().map(str::to_owned));
-                index += 1;
-            }
+            let pids = worker_tree(3);
             assert!(pids.len() >= 6);
             // Allow slower CI hosts as much time for startup as one simulated call.
             let delay = start.elapsed().max(Duration::from_millis(300));
@@ -1215,20 +1257,7 @@ def read_text(path):
         for pid in &pids[..3] {
             assert!(!remaining(pid), "unreaped direct child PID {pid}");
         }
-        // A bwrap namespace helper can briefly be a zombie owned by the
-        // host subreaper. Require every descendant to disappear as well.
-        let mut descendants = pids[3..].to_vec();
-        timeout(Duration::from_secs(1), async {
-            loop {
-                descendants.retain(remaining);
-                if descendants.is_empty() {
-                    break;
-                }
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("unreaped descendant PIDs {descendants:?}"));
+        assert_reaped(&pids[3..]).await;
         assert!(
             elapsed < 3 * delay,
             "batch took {elapsed:?} for three {delay:?} calls"

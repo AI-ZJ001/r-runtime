@@ -127,10 +127,21 @@ the configured output limit, whichever is smaller. Stderr is capped at
 64 KiB. Direct file-descriptor writes can corrupt the protocol. Keep tool
 return values JSON-compatible. Rust forwards recognized exception class
 names or a generic diagnostic, omitting exception text and stderr.
-A nonzero exit with no stdout reports a
-worker startup failure and exit status. Check bubblewrap, the interpreter
-and shared libraries first. An abrupt tool crash before replying can produce
-the same symptom.
+The private version 1 response must be a single JSON object with the matching
+call ID and known fields. Error responses must carry a null value. Empty
+successful exits, malformed or oversized replies, and failed exits with
+stdout report a tool execution error. A nonzero exit or signal with no
+stdout reports a worker startup failure and exit status. Check bubblewrap,
+the interpreter and shared libraries first. An abrupt tool crash before
+replying can produce the same symptom.
+
+Run `cargo test -p r-runtime-sandbox --lib` on Linux with working bubblewrap,
+Python 3 and host procfs. The tests exercise nested grants, links, redaction,
+crashes, network isolation and failed probes. Cancellation and timeout tests
+wait for a grandchild to start and check that the observed process tree
+disappears from host procfs within one second of the scheduler returning.
+That is a test deadline on a host with a working reaper. Cleanup can continue
+briefly after the call returns, and writes already made persist.
 
 Construction and model-only runs skip bubblewrap discovery. The first
 sandboxed call or `await runtime.check_sandbox()` checks bubblewrap's FD
