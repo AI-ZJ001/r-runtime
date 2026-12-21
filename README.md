@@ -177,9 +177,11 @@ The sandbox integration test runs a real Python worker inside bubblewrap and ver
 
 ## Wheel and Linux CI
 
-Build locally with `maturin build --locked --release -i python3.12`. Maturin audits
-the host ABI. The Linux workflow uses a manylinux_2_28 x86_64 build image for
-the CPython 3.12 artifact. Bubblewrap remains a system prerequisite.
+Build locally with `maturin build --locked --release`. PyO3 uses CPython's
+stable ABI starting at 3.11. One `cp311-abi3` wheel covers standard
+GIL-enabled CPython 3.11+ on a compatible Linux platform. Linux CI builds
+on manylinux_2_28 x86_64, checks the wheel tag and constructs a runtime
+from the same artifact on CPython 3.11 and 3.14.
 
 Provision two disposable, trusted self-hosted Linux x64 runners for the workflow.
 Both need bubblewrap with `--bind-fd`, `--ro-bind-fd`, seccomp and working user,

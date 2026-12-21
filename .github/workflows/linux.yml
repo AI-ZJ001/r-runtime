@@ -24,12 +24,32 @@ jobs:
           command: build
           target: x86_64
           manylinux: "2_28"
-          args: --locked --release --out dist -i python3.12
+          args: --locked --release --out dist -i python3.11
+      - name: Verify stable ABI wheel tag
+        run: test -f dist/*-cp311-abi3-*.whl
       - run: cp tests/integration/test_layout.py dist/
       - uses: actions/upload-artifact@v4
         with:
           name: linux-wheel
           path: dist/
+
+  model-only:
+    needs: wheel
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-wheel
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Construct a runtime from the same wheel on both Python versions
+        run: |
+          python -I -m pip install --no-index --no-deps ./*.whl
+          python -I -c 'from r_runtime import Runtime; Runtime(model=object())'
 
   installed:
     needs: wheel

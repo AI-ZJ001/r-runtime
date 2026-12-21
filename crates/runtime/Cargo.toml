@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 async-stream = "0.3"
 async-trait.workspace = true
-pyo3 = { version = "0.29", features = ["extension-module"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
 pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
 r-runtime-core = { path = "../core" }
 r-runtime-model = { path = "../model" }

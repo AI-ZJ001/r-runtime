@@ -93,10 +93,9 @@ globals) as a deliberate design, not an incidental optimization.
 
 ## Known traps
 
-- PyO3 is **not** built with the `abi3` stable-ABI feature, so the wheel is tied to a specific
-  Python minor version. `requires-python = ">=3.11"` in `pyproject.toml` is aspirational, not
-  actually covered by any single build — check which minor versions actually have a built wheel
-  before telling a user "it supports 3.11+".
+- PyO3 uses `abi3-py311` for standard GIL-enabled CPython 3.11+ on compatible Linux
+  platforms. Keep `extension-module` enabled for builds without libpython development files.
+  Check the `cp311-abi3` wheel tag and install the same artifact on multiple Python versions.
 - The sandboxed worker has no network and no state between calls by construction — don't "fix" a
   tool that seems to need either without checking whether that's actually a sandbox-policy
   decision the caller should make explicit (`NetworkPolicy`, `write_roots`), not a default to loosen.

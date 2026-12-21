@@ -1,6 +1,7 @@
 # How a run works
 
-Install a wheel matching your Linux host and CPython version, then configure
+Install the Linux `cp311-abi3` wheel matching your platform for standard
+GIL-enabled CPython 3.11 or later, then configure
 [the model and tools](../README.md). The Python package contains the public
 facade, a private PyO3 extension and a Python worker module. Rust and Maturin
 are build dependencies. Only sandboxed tool execution and explicit sandbox
