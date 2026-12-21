@@ -108,6 +108,8 @@ pub struct RunResult {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RuntimeConfig {
+    #[serde(default)]
+    pub system_prompt: Option<String>,
     #[serde(default = "default_model")]
     pub model: String,
     #[serde(default = "default_max_turns")]
@@ -125,6 +127,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            system_prompt: None,
             model: default_model(),
             max_turns: default_max_turns(),
             max_tool_calls: default_max_tool_calls(),

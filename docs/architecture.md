@@ -11,7 +11,9 @@ runtime dependencies, even when constructing a runtime without tools.
 1. `Runtime` resolves tool directories and Python installation paths and sends
    configuration to the extension. Rust builds a registry, selects a model,
    and probes bubblewrap. Each call to `run` or `stream` creates a fresh
-   conversation. There is no persistent history.
+   conversation. Set `Runtime(system_prompt="Be concise")` to prepend a
+   system message to each user prompt. By default only the user prompt is sent.
+   There is no persistent history.
 2. Tokio drives the loop. The default DeepSeek provider and the OpenAI
    provider both call Chat Completions in Rust. They decode SSE chunks,
    combine tool fragments by index, and emit text, tool calls and completion
@@ -27,8 +29,8 @@ runtime dependencies, even when constructing a runtime without tools.
    frame on stdout. Python prints during invocation go to stderr.
 5. The loop sends JSON results, including tool errors, back to the model
    using the tool call ID. A turn without tool calls completes the run.
-   Defaults allow 20 model turns and 64 tool calls. The prompt limit is
-   1 MiB and the accumulated text and tool-result budget is 16 MiB.
+   Defaults allow 20 model turns and 64 tool calls. Each prompt is limited
+   to 1 MiB and the accumulated text and tool-result budget is 16 MiB.
 
 ## Consuming results
 

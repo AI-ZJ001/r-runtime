@@ -70,7 +70,8 @@ impl<E: ToolExecutor> AgentRuntime<E> {
         events: mpsc::Sender<RuntimeEvent>,
     ) -> Result<RunResult, RuntimeError> {
         let run_id = Uuid::new_v4().to_string();
-        if prompt.len() > 1024 * 1024 {
+        let system_prompt = self.config.system_prompt.as_deref();
+        if prompt.len() > 1024 * 1024 || system_prompt.is_some_and(|s| s.len() > 1024 * 1024) {
             return Err(
                 r_runtime_model::ModelError::Protocol("input exceeds 1 MiB".to_owned()).into(),
             );
@@ -83,12 +84,13 @@ impl<E: ToolExecutor> AgentRuntime<E> {
         )
         .await?;
 
-        let mut messages = vec![Message::user(prompt)];
+        let mut conversation_bytes = prompt.len() + system_prompt.map_or(0, str::len);
+        let mut messages = Vec::new();
+        if let Some(system) = system_prompt {
+            messages.push(Message::system(system));
+        }
+        messages.push(Message::user(prompt));
         let mut final_text = String::new();
-        let mut conversation_bytes = messages[0]
-            .content
-            .as_ref()
-            .map_or(0, |content| content.len());
         let mut tool_call_count = 0_u32;
 
         for turn in 1..=self.config.max_turns {
@@ -270,6 +272,41 @@ mod tests {
             _cancellation: CancellationToken,
         ) -> Result<Value, ToolError> {
             Ok(json!({"text": format!("content at {}", call.name)}))
+        }
+    }
+
+    #[tokio::test]
+    async fn system_prompt_precedes_the_user_message_when_configured() {
+        for system_prompt in [None, Some("Be concise".to_owned())] {
+            let provider = Arc::new(QueueProvider {
+                turns: Mutex::new(VecDeque::from([vec![ModelEvent::Completed {
+                    finish_reason: None,
+                    usage: None,
+                }]])),
+                requests: Mutex::default(),
+            });
+            let scheduler = ToolScheduler::new(
+                ToolRegistry::new(vec![]).unwrap(),
+                Arc::new(TestExecutor),
+                1,
+            )
+            .unwrap();
+            let mut expected = Vec::new();
+            if system_prompt.is_some() {
+                expected.push(Message::system("Be concise"));
+            }
+            expected.push(Message::user("hello"));
+            let config = RuntimeConfig {
+                system_prompt,
+                ..RuntimeConfig::default()
+            };
+            let runtime = AgentRuntime::new(provider.clone(), scheduler, config);
+            let (sender, _receiver) = mpsc::channel(8);
+            runtime
+                .run("hello".into(), CancellationToken::new(), sender)
+                .await
+                .unwrap();
+            assert_eq!(provider.requests.lock().unwrap()[0].messages, expected);
         }
     }
 
