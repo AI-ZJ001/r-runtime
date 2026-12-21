@@ -1,0 +1,152 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PythonToolSpec {
+    pub name: String,
+    pub import_path: String,
+    #[serde(default)]
+    pub import_roots: Vec<String>,
+    pub description: String,
+    pub input_schema: Value,
+    #[serde(default)]
+    pub sandbox: SandboxPolicy,
+    #[serde(default)]
+    pub parallel_safe: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxPolicy {
+    #[serde(default)]
+    pub read_roots: Vec<String>,
+    #[serde(default)]
+    pub write_roots: Vec<String>,
+    #[serde(default)]
+    pub network: NetworkPolicy,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_output_limit")]
+    pub output_limit_bytes: usize,
+    #[serde(default = "default_cpu_time_seconds")]
+    pub cpu_time_seconds: u64,
+    #[serde(default = "default_memory_limit_bytes")]
+    pub memory_limit_bytes: u64,
+    #[serde(default = "default_file_size_limit_bytes")]
+    pub file_size_limit_bytes: u64,
+    #[serde(default = "default_open_file_limit")]
+    pub open_file_limit: u64,
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self {
+            read_roots: Vec::new(),
+            write_roots: Vec::new(),
+            network: NetworkPolicy::Deny,
+            timeout_ms: default_timeout_ms(),
+            output_limit_bytes: default_output_limit(),
+            cpu_time_seconds: default_cpu_time_seconds(),
+            memory_limit_bytes: default_memory_limit_bytes(),
+            file_size_limit_bytes: default_file_size_limit_bytes(),
+            open_file_limit: default_open_file_limit(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkPolicy {
+    #[default]
+    Deny,
+}
+
+fn default_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_output_limit() -> usize {
+    4 * 1024 * 1024
+}
+
+fn default_cpu_time_seconds() -> u64 {
+    30
+}
+
+fn default_memory_limit_bytes() -> u64 {
+    1024 * 1024 * 1024
+}
+
+fn default_file_size_limit_bytes() -> u64 {
+    256 * 1024 * 1024
+}
+
+fn default_open_file_limit() -> u64 {
+    128
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RuntimeEvent {
+    RunStarted { run_id: String },
+    ModelStarted { turn: u32 },
+    TextDelta { text: String },
+    ToolStarted { tool_call_id: String, name: String },
+    ToolFinished { tool_call_id: String, name: String },
+    RunCompleted { text: String },
+    RunFailed { message: String },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RunResult {
+    pub run_id: String,
+    pub text: String,
+    pub turns: u32,
+    pub tool_calls: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RuntimeConfig {
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_max_turns")]
+    pub max_turns: u32,
+    #[serde(default = "default_max_tool_calls")]
+    pub max_tool_calls: u32,
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: usize,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            model: default_model(),
+            max_turns: default_max_turns(),
+            max_tool_calls: default_max_tool_calls(),
+            max_concurrency: default_max_concurrency(),
+            temperature: None,
+            max_tokens: None,
+        }
+    }
+}
+
+fn default_model() -> String {
+    "deepseek-flash".to_owned()
+}
+
+fn default_max_turns() -> u32 {
+    20
+}
+
+fn default_max_tool_calls() -> u32 {
+    64
+}
+
+fn default_max_concurrency() -> usize {
+    4
+}

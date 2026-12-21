@@ -1,0 +1,911 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use async_stream::try_stream;
+use async_trait::async_trait;
+use futures_core::Stream;
+use futures_util::StreamExt;
+use reqwest::{header, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+
+const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
+const DEFAULT_MODEL: &str = "deepseek-flash";
+const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+
+pub type ModelResult<T> = Result<T, ModelError>;
+pub type ModelStream = Pin<Box<dyn Stream<Item = ModelResult<ModelEvent>> + Send + 'static>>;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ModelError {
+    #[error("model configuration error: {0}")]
+    Configuration(String),
+    #[error("model request failed with HTTP {status}: {message}")]
+    Http { status: u16, message: String },
+    #[error("model transport error: {0}")]
+    Transport(String),
+    #[error("invalid model response: {0}")]
+    Protocol(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::text(Role::System, content)
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::text(Role::User, content)
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::text(Role::Assistant, content)
+    }
+
+    pub fn assistant_tool_calls(calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: None,
+            tool_calls: calls,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: Role::Tool,
+            content: Some(content.into()),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.into()),
+        }
+    }
+
+    fn text(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: Some(content.into()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Raw JSON text is retained so the runtime can report malformed arguments.
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRequest {
+    /// None selects the provider's configured default model.
+    #[serde(default)]
+    pub model: Option<String>,
+    pub messages: Vec<Message>,
+    #[serde(default)]
+    pub tools: Vec<ToolDefinition>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelEvent {
+    TextDelta(String),
+    ToolCall(ToolCall),
+    Completed {
+        finish_reason: Option<String>,
+        usage: Option<TokenUsage>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream>;
+}
+
+/// DeepSeek's OpenAI-compatible Chat Completions provider.
+pub struct DeepSeekProvider {
+    client: reqwest::Client,
+    endpoint: Url,
+    model: String,
+    api_key: String,
+}
+
+impl fmt::Debug for DeepSeekProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeepSeekProvider")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl DeepSeekProvider {
+    /// Reads DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, and DEEPSEEK_MODEL.
+    pub fn from_env() -> ModelResult<Self> {
+        let api_key = std::env::var("DEEPSEEK_API_KEY")
+            .map_err(|_| ModelError::Configuration("DEEPSEEK_API_KEY is not set".into()))?;
+        let base_url =
+            std::env::var("DEEPSEEK_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
+        let model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
+        Self::new(api_key, base_url, model)
+    }
+
+    pub fn new(
+        api_key: impl Into<String>,
+        base_url: impl AsRef<str>,
+        model: impl Into<String>,
+    ) -> ModelResult<Self> {
+        let api_key = api_key.into();
+        let base_url = base_url.as_ref().trim_end_matches('/');
+        let model = model.into();
+        if api_key.trim().is_empty() {
+            return Err(ModelError::Configuration("API key is empty".into()));
+        }
+        if model.trim().is_empty() {
+            return Err(ModelError::Configuration("model name is empty".into()));
+        }
+        let endpoint = Url::parse(&format!("{base_url}/chat/completions"))
+            .map_err(|_| ModelError::Configuration("invalid base URL".into()))?;
+        if !matches!(endpoint.scheme(), "http" | "https")
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(ModelError::Configuration(
+                "base URL must be an http(s) URL without credentials, query, or fragment".into(),
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .build()
+            .map_err(|err| ModelError::Configuration(err.to_string()))?;
+        Ok(Self {
+            client,
+            endpoint,
+            model,
+            api_key,
+        })
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+#[async_trait]
+impl ModelProvider for DeepSeekProvider {
+    async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
+        validate_request(&request)?;
+        let body = request_body(&request, &self.model);
+        let response = self
+            .client
+            .post(self.endpoint.clone())
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.api_key))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| ModelError::Transport(err.to_string()))?;
+
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let message = read_error_body(response).await;
+            let message = message.replace(&self.api_key, "[REDACTED]");
+            return Err(ModelError::Http { status, message });
+        }
+
+        let mut chunks = response.bytes_stream();
+        let stream = try_stream! {
+            let mut decoder = SseDecoder::default();
+            let mut tool_calls = BTreeMap::<u32, ToolCallBuilder>::new();
+            let mut finish_reason = None;
+            let mut usage = None;
+            let mut done = false;
+
+            while let Some(chunk) = chunks.next().await {
+                let chunk = chunk.map_err(|err| ModelError::Transport(err.to_string()))?;
+                for data in decoder.push(&chunk)? {
+                    if data == "[DONE]" {
+                        done = true;
+                        break;
+                    }
+                    for event in
+                        apply_completion_data(&data, &mut tool_calls, &mut finish_reason, &mut usage)?
+                    {
+                        yield event;
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+
+            if !done {
+                for data in decoder.finish()? {
+                    if data == "[DONE]" {
+                        done = true;
+                        break;
+                    }
+                    for event in
+                        apply_completion_data(&data, &mut tool_calls, &mut finish_reason, &mut usage)?
+                    {
+                        yield event;
+                    }
+                }
+            }
+
+            if !done {
+                Err(ModelError::Protocol("stream ended before [DONE]".into()))?;
+            }
+            for (_, tool_call) in tool_calls {
+                yield ModelEvent::ToolCall(tool_call.finish()?);
+            }
+            yield ModelEvent::Completed { finish_reason, usage };
+        };
+        Ok(Box::pin(stream))
+    }
+}
+
+fn apply_completion_data(
+    data: &str,
+    tool_calls: &mut BTreeMap<u32, ToolCallBuilder>,
+    finish_reason: &mut Option<String>,
+    usage: &mut Option<TokenUsage>,
+) -> ModelResult<Vec<ModelEvent>> {
+    let parsed: CompletionChunk = serde_json::from_str(data)
+        .map_err(|err| ModelError::Protocol(format!("invalid SSE JSON: {err}")))?;
+    let mut events = Vec::new();
+    if let Some(value) = parsed.usage {
+        *usage = Some(value.into());
+    }
+    if let Some(choice) = parsed.choices.into_iter().next() {
+        if let Some(content) = choice.delta.content {
+            if !content.is_empty() {
+                events.push(ModelEvent::TextDelta(content));
+            }
+        }
+        for delta in choice.delta.tool_calls {
+            tool_calls.entry(delta.index).or_default().apply(delta)?;
+        }
+        if choice.finish_reason.is_some() {
+            *finish_reason = choice.finish_reason;
+        }
+    }
+    Ok(events)
+}
+
+/// Deterministic provider for Core and integration tests.
+#[derive(Clone, Default)]
+pub struct MockModelProvider {
+    events: Arc<Vec<ModelResult<ModelEvent>>>,
+    requests: Arc<Mutex<Vec<ModelRequest>>>,
+}
+
+impl MockModelProvider {
+    pub fn new(events: impl IntoIterator<Item = ModelEvent>) -> Self {
+        Self::with_results(events.into_iter().map(Ok))
+    }
+
+    pub fn with_results(events: impl IntoIterator<Item = ModelResult<ModelEvent>>) -> Self {
+        Self {
+            events: Arc::new(events.into_iter().collect()),
+            requests: Arc::default(),
+        }
+    }
+
+    pub fn requests(&self) -> Vec<ModelRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[async_trait]
+impl ModelProvider for MockModelProvider {
+    async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request);
+        let events = self.events.as_ref().clone();
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+}
+
+fn validate_request(request: &ModelRequest) -> ModelResult<()> {
+    if request.messages.is_empty() {
+        return Err(ModelError::Protocol("messages must not be empty".into()));
+    }
+    if request
+        .model
+        .as_deref()
+        .is_some_and(|model| model.trim().is_empty())
+    {
+        return Err(ModelError::Protocol("model name must not be empty".into()));
+    }
+    if request.max_tokens == Some(0) {
+        return Err(ModelError::Protocol(
+            "max_tokens must be greater than zero".into(),
+        ));
+    }
+    if request
+        .temperature
+        .is_some_and(|temperature| !temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
+    {
+        return Err(ModelError::Protocol(
+            "temperature must be finite and between 0 and 2".into(),
+        ));
+    }
+    let mut names = std::collections::HashSet::new();
+    for message in &request.messages {
+        if (message.role == Role::Tool) != message.tool_call_id.is_some() {
+            return Err(ModelError::Protocol(
+                "only tool messages must have a tool_call_id".into(),
+            ));
+        }
+        if message.role != Role::Assistant && !message.tool_calls.is_empty() {
+            return Err(ModelError::Protocol(
+                "only assistant messages can contain tool calls".into(),
+            ));
+        }
+        if message.content.is_none()
+            && (message.role != Role::Assistant || message.tool_calls.is_empty())
+        {
+            return Err(ModelError::Protocol(
+                "message content is required unless an assistant message has tool calls".into(),
+            ));
+        }
+    }
+    for tool in &request.tools {
+        if tool.name.trim().is_empty() || !names.insert(tool.name.as_str()) {
+            return Err(ModelError::Protocol(
+                "tool names must be non-empty and unique".into(),
+            ));
+        }
+        if !tool.parameters.is_object() {
+            return Err(ModelError::Protocol(format!(
+                "parameters for tool {:?} must be a JSON object",
+                tool.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn request_body(request: &ModelRequest, default_model: &str) -> Value {
+    let messages = request.messages.iter().map(|message| {
+        let role = match message.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        };
+        let mut value = json!({ "role": role, "content": message.content });
+        if message.role == Role::Assistant && !message.tool_calls.is_empty() {
+            value["tool_calls"] = json!(message
+                .tool_calls
+                .iter()
+                .map(|call| json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    }
+                }))
+                .collect::<Vec<_>>());
+        }
+        if let Some(call_id) = &message.tool_call_id {
+            value["tool_call_id"] = json!(call_id);
+        }
+        value
+    });
+    let mut body = json!({
+        "model": request.model.as_deref().unwrap_or(default_model),
+        "messages": messages.collect::<Vec<_>>(),
+        "stream": true,
+        // DeepSeek thinking mode can require replaying hidden reasoning fields
+        // in every assistant tool-call message. V1 intentionally disables it.
+        "thinking": { "type": "disabled" },
+    });
+    if let Some(temperature) = request.temperature {
+        body["temperature"] = json!(temperature);
+    }
+    if let Some(max_tokens) = request.max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = json!(request
+            .tools
+            .iter()
+            .map(|tool| json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                }
+            }))
+            .collect::<Vec<_>>());
+    }
+    body
+}
+
+async fn read_error_body(response: reqwest::Response) -> String {
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(chunk) => {
+                let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                if bytes.len() >= MAX_ERROR_BODY_BYTES {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[derive(Default)]
+struct SseDecoder {
+    buffer: Vec<u8>,
+    data: Vec<String>,
+    event_bytes: usize,
+}
+
+impl SseDecoder {
+    fn push(&mut self, chunk: &[u8]) -> ModelResult<Vec<String>> {
+        self.buffer.extend_from_slice(chunk);
+        if self.buffer.len() > MAX_SSE_EVENT_BYTES && !self.buffer.contains(&b'\n') {
+            return Err(ModelError::Protocol("SSE line exceeds size limit".into()));
+        }
+        let mut events = Vec::new();
+        while let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let mut line = self.buffer.drain(..=newline).collect::<Vec<_>>();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.process_line(&line, &mut events)?;
+        }
+        if self.buffer.len() + self.event_bytes > MAX_SSE_EVENT_BYTES {
+            return Err(ModelError::Protocol("SSE event exceeds size limit".into()));
+        }
+        Ok(events)
+    }
+
+    fn finish(&mut self) -> ModelResult<Vec<String>> {
+        let mut events = Vec::new();
+        if !self.buffer.is_empty() {
+            let line = std::mem::take(&mut self.buffer);
+            self.process_line(&line, &mut events)?;
+        }
+        self.dispatch(&mut events);
+        Ok(events)
+    }
+
+    fn process_line(&mut self, line: &[u8], events: &mut Vec<String>) -> ModelResult<()> {
+        if line.len() > MAX_SSE_EVENT_BYTES {
+            return Err(ModelError::Protocol("SSE line exceeds size limit".into()));
+        }
+        if line.is_empty() {
+            self.dispatch(events);
+            return Ok(());
+        }
+        if line.starts_with(b":") {
+            return Ok(());
+        }
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            return Ok(());
+        };
+        if &line[..colon] != b"data" {
+            return Ok(());
+        }
+        let mut value = &line[colon + 1..];
+        if value.first() == Some(&b' ') {
+            value = &value[1..];
+        }
+        self.event_bytes += value.len();
+        if self.event_bytes > MAX_SSE_EVENT_BYTES {
+            return Err(ModelError::Protocol("SSE event exceeds size limit".into()));
+        }
+        self.data.push(
+            String::from_utf8(value.to_vec())
+                .map_err(|_| ModelError::Protocol("SSE data is not valid UTF-8".into()))?,
+        );
+        Ok(())
+    }
+
+    fn dispatch(&mut self, events: &mut Vec<String>) {
+        if !self.data.is_empty() {
+            events.push(std::mem::take(&mut self.data).join("\n"));
+        }
+        self.event_bytes = 0;
+    }
+}
+
+#[derive(Default)]
+struct ToolCallBuilder {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl ToolCallBuilder {
+    fn apply(&mut self, delta: ToolCallDelta) -> ModelResult<()> {
+        if let Some(id) = delta.id {
+            if !self.id.is_empty() && self.id != id {
+                return Err(ModelError::Protocol(
+                    "tool call id changed while streaming".into(),
+                ));
+            }
+            self.id = id;
+        }
+        if let Some(function) = delta.function {
+            if let Some(name) = function.name {
+                self.name.push_str(&name);
+            }
+            if let Some(arguments) = function.arguments {
+                self.arguments.push_str(&arguments);
+                if self.arguments.len() > MAX_SSE_EVENT_BYTES {
+                    return Err(ModelError::Protocol(
+                        "tool arguments exceed size limit".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> ModelResult<ToolCall> {
+        if self.id.is_empty() || self.name.is_empty() {
+            return Err(ModelError::Protocol(
+                "streamed tool call is missing id or function name".into(),
+            ));
+        }
+        Ok(ToolCall {
+            id: self.id,
+            name: self.name,
+            arguments: self.arguments,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct CompletionChunk {
+    #[serde(default)]
+    choices: Vec<Choice>,
+    usage: Option<ApiUsage>,
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    #[serde(default)]
+    delta: Delta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct Delta {
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ToolCallDelta>,
+}
+
+#[derive(Deserialize)]
+struct ToolCallDelta {
+    index: u32,
+    id: Option<String>,
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct FunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+}
+
+impl From<ApiUsage> for TokenUsage {
+    fn from(value: ApiUsage) -> Self {
+        Self {
+            prompt_tokens: value.prompt_tokens,
+            completion_tokens: value.completion_tokens,
+            total_tokens: value.total_tokens,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_executor::block_on;
+    use futures_util::TryStreamExt;
+
+    #[test]
+    fn sse_decoder_handles_chunk_boundaries_and_keepalives() {
+        let mut decoder = SseDecoder::default();
+        assert!(decoder
+            .push(b": keep-alive\n\ndata: {\"x\":")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            decoder.push(b"1}\n\ndata: [DONE]\n\n").unwrap(),
+            ["{\"x\":1}", "[DONE]"]
+        );
+    }
+
+    #[test]
+    fn tool_call_fragments_are_assembled_without_parsing_arguments() {
+        let mut call = ToolCallBuilder::default();
+        call.apply(ToolCallDelta {
+            index: 0,
+            id: Some("call_1".into()),
+            function: Some(FunctionDelta {
+                name: Some("read_".into()),
+                arguments: Some("{\"path\":".into()),
+            }),
+        })
+        .unwrap();
+        call.apply(ToolCallDelta {
+            index: 0,
+            id: None,
+            function: Some(FunctionDelta {
+                name: Some("text".into()),
+                arguments: Some("\"a.txt\"}".into()),
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            call.finish().unwrap(),
+            ToolCall {
+                id: "call_1".into(),
+                name: "read_text".into(),
+                arguments: "{\"path\":\"a.txt\"}".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn provider_debug_redacts_key_and_uses_configured_defaults() {
+        let provider =
+            DeepSeekProvider::new("unit-test-secret", DEFAULT_BASE_URL, DEFAULT_MODEL).unwrap();
+        let debug = format!("{provider:?}");
+        assert!(!debug.contains("unit-test-secret"));
+        assert!(debug.contains("[REDACTED]"));
+        assert_eq!(provider.model(), DEFAULT_MODEL);
+        assert!(provider.endpoint.as_str().ends_with("/chat/completions"));
+    }
+
+    #[test]
+    fn request_body_disables_thinking_and_preserves_tool_protocol() {
+        let request = ModelRequest {
+            model: None,
+            messages: vec![
+                Message::assistant_tool_calls(vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "read_text".into(),
+                    arguments: "{\"path\":\"a.txt\"}".into(),
+                }]),
+                Message::tool_result("call_1", "contents"),
+            ],
+            tools: vec![ToolDefinition {
+                name: "read_text".into(),
+                description: "Read a file".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            temperature: None,
+            max_tokens: None,
+        };
+        let body = request_body(&request, DEFAULT_MODEL);
+        assert_eq!(body["model"], DEFAULT_MODEL);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert_eq!(body["messages"][0]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(
+            body["messages"][0]["tool_calls"][0]["function"]["name"],
+            "read_text"
+        );
+        assert_eq!(body["messages"][1]["tool_call_id"], "call_1");
+        assert_eq!(body["tools"][0]["function"]["name"], "read_text");
+    }
+
+    #[test]
+    fn request_validation_rejects_ambiguous_tools() {
+        let request = ModelRequest {
+            model: None,
+            messages: vec![Message::user("hello")],
+            tools: vec![
+                ToolDefinition {
+                    name: "same".into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                },
+                ToolDefinition {
+                    name: "same".into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                },
+            ],
+            temperature: None,
+            max_tokens: None,
+        };
+        assert!(matches!(
+            validate_request(&request),
+            Err(ModelError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn mock_provider_records_request_and_streams_events() {
+        let provider = MockModelProvider::new([
+            ModelEvent::TextDelta("hello".into()),
+            ModelEvent::Completed {
+                finish_reason: Some("stop".into()),
+                usage: None,
+            },
+        ]);
+        let request = ModelRequest {
+            model: None,
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+        };
+        let expected_request = request.clone();
+        let stream = block_on(provider.stream(request)).unwrap();
+        let events = block_on(stream.try_collect::<Vec<_>>()).unwrap();
+        assert_eq!(events[0], ModelEvent::TextDelta("hello".into()));
+        assert_eq!(provider.requests(), [expected_request]);
+    }
+
+    #[tokio::test]
+    async fn deepseek_provider_decodes_mocked_stream_and_sends_tool_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            let content_length = loop {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break (header_end + 4, length);
+                }
+            };
+            while request.len() < content_length.0 + content_length.1 {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            let header_text = String::from_utf8_lossy(&request[..content_length.0]);
+            assert!(header_text
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("authorization: bearer test-key")));
+            let body: Value = serde_json::from_slice(
+                &request[content_length.0..content_length.0 + content_length.1],
+            )
+            .unwrap();
+            assert_eq!(body["model"], DEFAULT_MODEL);
+            assert_eq!(body["thinking"]["type"], "disabled");
+            assert_eq!(body["tools"][0]["function"]["name"], "read_text");
+
+            let response_body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"text\",\"arguments\":\"\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let provider =
+            DeepSeekProvider::new("test-key", format!("http://{address}"), DEFAULT_MODEL).unwrap();
+        let request = ModelRequest {
+            model: None,
+            messages: vec![Message::user("read a file")],
+            tools: vec![ToolDefinition {
+                name: "read_text".into(),
+                description: "Read text".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            temperature: None,
+            max_tokens: None,
+        };
+        let events = provider
+            .stream(request)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(events[0], ModelEvent::TextDelta("hello ".into()));
+        assert_eq!(
+            events[1],
+            ModelEvent::ToolCall(ToolCall {
+                id: "call_1".into(),
+                name: "read_text".into(),
+                arguments: "{\"path\":\"a.txt\"}".into(),
+            })
+        );
+        assert!(matches!(
+            events[2],
+            ModelEvent::Completed {
+                finish_reason: Some(ref reason),
+                ..
+            } if reason == "tool_calls"
+        ));
+        server.await.unwrap();
+    }
+}

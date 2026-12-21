@@ -1,0 +1,15 @@
+[package]
+name = "r-runtime-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+r-runtime-model = { path = "../model" }
+r-runtime-protocol = { path = "../protocol" }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+jsonschema = "0.33"
