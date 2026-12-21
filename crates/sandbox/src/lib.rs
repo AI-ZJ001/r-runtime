@@ -60,6 +60,10 @@ pub enum SandboxError {
     InvalidResult,
     #[error("sandbox setup failed: {0}")]
     Setup(String),
+    #[error(
+        "sandbox worker failed to start or exited before replying ({0}); check bubblewrap, Python and its shared libraries"
+    )]
+    WorkerFailedToStart(std::process::ExitStatus),
     #[error("sandbox worker failed: {0}")]
     Worker(String),
     #[error("sandbox worker was cancelled")]
@@ -234,14 +238,8 @@ impl SandboxedPythonExecutor {
             .stdin
             .take()
             .ok_or_else(|| SandboxError::Setup("worker stdin was unavailable".into()))?;
-        stdin
-            .write_all(&input)
-            .await
-            .map_err(|_| SandboxError::Setup("could not write worker request".into()))?;
-        stdin
-            .shutdown()
-            .await
-            .map_err(|_| SandboxError::Setup("could not close worker input".into()))?;
+        // An early exit can close the pipe before the request is written.
+        let write_result = stdin.write_all(&input).await;
         drop(stdin);
 
         let stdout = child
@@ -273,6 +271,9 @@ impl SandboxedPythonExecutor {
             return Err(SandboxError::OutputLimit);
         }
         if !status.success() {
+            if stdout_bytes.is_empty() {
+                return Err(SandboxError::WorkerFailedToStart(status));
+            }
             return Err(SandboxError::Worker(format!(
                 "worker exited with status {}",
                 status
@@ -280,6 +281,7 @@ impl SandboxedPythonExecutor {
                     .map_or_else(|| "signal".into(), |code| code.to_string())
             )));
         }
+        write_result.map_err(|_| SandboxError::Setup("could not write worker request".into()))?;
         let response: WorkerResponse =
             serde_json::from_slice(&stdout_bytes).map_err(|_| SandboxError::InvalidResult)?;
         if response.protocol_version != 1 || response.tool_call_id != call.id {
@@ -717,7 +719,7 @@ mod tests {
         let output = StdCommand::new("python3")
             .args([
                 "-c",
-                "import json,sys,sysconfig; p=sysconfig.get_paths(); print(json.dumps({'exe':sys.executable,'roots':[p[k] for k in ('stdlib','platstdlib','purelib','platlib')]}))",
+                "import json,sys,sysconfig; p=sysconfig.get_paths(); print(json.dumps({'exe':sys.executable,'roots':[sys.base_prefix,sys.prefix]+[p[k] for k in ('stdlib','platstdlib','purelib','platlib')]}))",
             ])
             .output()
             .ok()?;
@@ -761,6 +763,49 @@ mod tests {
                 ..SandboxPolicy::default()
             },
             parallel_safe: false,
+        }
+    }
+
+    fn fake_bwrap(dir: &Path, script: &str) -> SandboxConfig {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("bwrap");
+        std::fs::write(&path, format!(
+            "#!/bin/sh\nif [ \"$1\" = --help ]; then echo --ro-bind-fd --bind-fd --seccomp; exit 0; fi\n{script}\n"
+        )).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = SandboxConfig::new("/usr/bin/true", vec!["/usr".into()]);
+        config.bwrap = Some(path);
+        config
+    }
+
+    fn call() -> ToolCall {
+        ToolCall {
+            id: "call".into(),
+            name: "read_text".into(),
+            arguments: r#"{"path":"file"}"#.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_stdout_on_failed_launch_preserves_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        for code in [1, 126, 127] {
+            let script = format!("case \"$*\" in *--seccomp*) exit {code};; esac");
+            let executor = SandboxedPythonExecutor::new(fake_bwrap(dir.path(), &script)).unwrap();
+            let tool = spec(dir.path(), dir.path());
+            let result = executor
+                .execute_linux(tool.clone(), call(), CancellationToken::new())
+                .await;
+            assert!(
+                matches!(result, Err(SandboxError::WorkerFailedToStart(status)) if status.code() == Some(code))
+            );
+            let err = executor
+                .execute(tool, call(), CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ToolError::Execution { message, .. } if message.contains("failed to start"))
+            );
         }
     }
 
