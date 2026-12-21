@@ -142,13 +142,13 @@ for a single pass through the list.
 
 ## Public Python API
 
-The frozen type set is `r_runtime.__all__`.
+The frozen public surface is `r_runtime.__all__`.
 
-| Area | Types |
+| Area | Exports |
 | --- | --- |
 | Running | `Runtime`, `RunResult`, `RuntimeEvent` |
 | Adapters | `ModelAdapter`, `ModelRequest`, `ModelEvent` |
-| Tools | `PythonTool`, `SandboxPolicy` |
+| Tools | `tool`, `PythonTool`, `SandboxPolicy` |
 | Errors | `RRuntimeError`, `ModelError`, `SandboxError`, `ToolError`, `ToolRegistrationError` |
 
 The error classes are exported. Validation and native failures can also raise
@@ -159,3 +159,9 @@ Any addition, rename or removal requires a compatibility review covering
 existing imports, constructor calls, event and exception handling, versioning,
 and migration or deprecation guidance. Record the decision in the change and
 update the export test and this table together.
+
+Compatibility review (D2, P1.1) approved the additive `tool` function and
+optional root inference in `PythonTool.from_function`. Existing imports,
+constructors, explicit roots, events and exceptions remain supported.
+No version bump, deprecation or migration is required. A decorated name
+holds a `PythonTool`. Use `tool(fn)` to keep the original binding callable.

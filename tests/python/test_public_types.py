@@ -26,7 +26,9 @@ class PublicApiTests(unittest.TestCase):
             "PythonTool", "RRuntimeError", "RunResult", "Runtime", "RuntimeEvent",
             "SandboxError", "SandboxPolicy", "ToolError", "ToolRegistrationError",
         }
-        self.assertCountEqual(r_runtime.__all__, expected)
+        self.assertCountEqual(r_runtime.__all__, expected | {"tool"})
+        self.assertTrue(callable(r_runtime.tool))
+        self.assertEqual(r_runtime.tool.__module__, "r_runtime.tools")
         for name in expected:
             value = getattr(r_runtime, name)
             self.assertIsInstance(value, type)

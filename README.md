@@ -6,6 +6,39 @@ See [architecture and public API](docs/architecture.md), [sandbox guarantees](do
 and [latency measurement](docs/performance.md). Install a compatible wheel with
 `python -m pip install ./path/to/package.whl`. Linux bubblewrap is installed separately.
 
+## Define a Python tool
+
+Install the wheel and set `DEEPSEEK_API_KEY` in your environment. Save this
+function in `my_tools.py` in a dedicated directory. The worker can read
+the entire directory. Keep secrets elsewhere.
+
+```python
+from r_runtime import tool
+
+@tool
+def add(a: int, b: int) -> int:
+    """Add two integers."""
+    return a + b
+```
+
+Run `python app.py` from the same directory with this separate `app.py`.
+
+```python
+import asyncio
+from my_tools import add
+from r_runtime import Runtime
+
+result = asyncio.run(Runtime(tools=[add]).run("Use add to sum 19 and 23."))
+print(result.text)
+```
+
+`@tool` also accepts async functions and options such as
+`@tool(name="sum_values", parallel_safe=True)`. Use importable module-level
+functions outside `__main__`. For a local package, set `import_roots` to a
+tuple containing the absolute directory **above** the package if it is
+outside the worker's Python installation. Import only trusted modules.
+Registration and annotation resolution run on the host.
+
 ## Development setup
 
 Requires Rust, Python 3.11+, Maturin, and Linux bubblewrap (`bwrap`). The host kernel must permit the user, PID, IPC, and network namespaces used by the sandbox. Docker is not required.

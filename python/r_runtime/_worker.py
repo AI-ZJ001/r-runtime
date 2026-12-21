@@ -8,6 +8,8 @@ import resource
 import sys
 from typing import Any
 
+from .tools import _DecoratedTool
+
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESULT_BYTES = 4 * 1024 * 1024
 
@@ -29,6 +31,8 @@ def _load_tool(import_path: str) -> Any:
     value: Any = importlib.import_module(module_name)
     for attribute in attribute_path.split("."):
         value = getattr(value, attribute)
+    if isinstance(value, _DecoratedTool):
+        value = value.__wrapped__
     if not callable(value):
         raise TypeError("registered tool is not callable")
     return value

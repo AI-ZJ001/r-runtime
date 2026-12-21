@@ -18,6 +18,22 @@ class ToolModel:
 
 
 class FromFunctionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_worker_reimports_decorated_async_tool(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "decorated_tool.py")
+            source.write_text(
+                "from r_runtime import tool\n"
+                "@tool(name='format_item')\n"
+                "async def label(name: str, count: int) -> str:\n"
+                "    return name * count\n",
+                encoding="utf-8",
+            )
+            spec = importlib.util.spec_from_file_location("decorated_tool", source)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            result = await Runtime(model=ToolModel(), tools=[module.label]).run("format")
+            self.assertEqual(json.loads(result.text), "AdaAdaAda")
+
     async def test_generated_tool_executes_through_sandbox(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
