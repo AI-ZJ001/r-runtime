@@ -1210,12 +1210,25 @@ def read_text(path):
             assert_eq!(result.unwrap(), call.id);
             assert!(elapsed_ms > 0);
         }
-        for pid in pids {
-            assert!(
-                !Path::new(&format!("/proc/{pid}")).try_exists().unwrap(),
-                "unreaped PID {pid}"
-            );
+        // wait() must have reaped all three direct children by batch completion.
+        let remaining = |pid: &String| Path::new(&format!("/proc/{pid}")).try_exists().unwrap();
+        for pid in &pids[..3] {
+            assert!(!remaining(pid), "unreaped direct child PID {pid}");
         }
+        // A bwrap namespace helper can briefly be a zombie owned by the
+        // host subreaper. Require every descendant to disappear as well.
+        let mut descendants = pids[3..].to_vec();
+        timeout(Duration::from_secs(1), async {
+            loop {
+                descendants.retain(remaining);
+                if descendants.is_empty() {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("unreaped descendant PIDs {descendants:?}"));
         assert!(
             elapsed < 3 * delay,
             "batch took {elapsed:?} for three {delay:?} calls"
