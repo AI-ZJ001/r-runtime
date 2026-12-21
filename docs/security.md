@@ -9,8 +9,8 @@ the tool. Anything a tool can read may reach the model in its result.
 
 ## What the worker can access
 
-- Bubblewrap gives each call a separate mount view and user, PID, IPC and
-  network namespaces. It clears the environment, sets a minimal PATH and
+- Bubblewrap gives each call a separate mount view and user, PID and IPC
+  namespaces. It clears the environment, sets a minimal PATH and
   Python import path, disables user site packages and uses a private tmpfs
   at `/tmp` for HOME. The model client's environment stays on the host.
 - The worker sees read-only system binaries and libraries under `/usr`,
@@ -34,10 +34,23 @@ the tool. Anything a tool can read may reach the model in its result.
   Authorized outputs can be overwritten, deleted or shared across calls.
   Use per-run directories when data must stay separate. Keep host service
   sockets and trusted executable code out of writable directories.
-- Network policy only supports `deny`. A seccomp denylist additionally blocks
-  IPv4, IPv6 and packet socket creation, mount and namespace operations,
-  tracing and selected kernel interfaces. This is not a syscall allowlist.
-  Do not expose sensitive Unix sockets through authorized directories.
+- Both network policies retain the seccomp restrictions on packet sockets,
+  mount and namespace operations, tracing and selected kernel interfaces.
+  Keep sensitive Unix sockets out of authorized directories.
+
+## Network permissions
+
+Each `PythonTool` has its own `SandboxPolicy`. The default `network="deny"`
+gives the worker a private network namespace and blocks IPv4 and IPv6 socket
+creation with seccomp. The policy also applies to the worker's descendants.
+
+Setting `network="allow"` shares the runtime's network namespace and permits
+IPv4 and IPv6 sockets. The tool can contact reachable services, including
+loopback and internal endpoints, listen on ports and send data it can read.
+There is no host or port allowlist. Grant this only to trusted tools and
+limit their readable data. The grant leaves file mounts unchanged, so the
+host's DNS resolver configuration and CA certificates under `/etc` are
+not automatically available.
 
 ## Limits and failure behavior
 

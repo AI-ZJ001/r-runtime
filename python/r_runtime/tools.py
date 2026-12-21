@@ -5,6 +5,8 @@ from typing import Any
 
 @dataclass(frozen=True)
 class SandboxPolicy:
+    """Per-tool limits. Set network="allow" to share the host network, including loopback."""
+
     read_roots: tuple[str, ...] = ()
     write_roots: tuple[str, ...] = ()
     timeout_ms: int = 30_000
@@ -16,8 +18,8 @@ class SandboxPolicy:
     network: str = "deny"
 
     def __post_init__(self) -> None:
-        if self.network != "deny":
-            raise ValueError("the first release supports network='deny' only")
+        if self.network not in ("deny", "allow"):
+            raise ValueError("network must be 'deny' or 'allow'")
         if not 1 <= self.timeout_ms <= 600_000:
             raise ValueError("timeout_ms must be between 1 and 600000")
         if not 1 <= self.output_limit_bytes <= 16 * 1024 * 1024:

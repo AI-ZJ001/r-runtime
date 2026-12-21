@@ -60,6 +60,8 @@ impl Default for SandboxPolicy {
 pub enum NetworkPolicy {
     #[default]
     Deny,
+    /// Share the runtime's network namespace, including loopback services.
+    Allow,
 }
 
 fn default_timeout_ms() -> u64 {

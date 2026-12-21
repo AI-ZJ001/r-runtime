@@ -77,7 +77,13 @@ def read_text(path: str) -> str:
 
 The worker's current directory is the first writable root, or the first read-only root when no writable root is configured. In the example that is the `workspace` directory, so `path="report.txt"` resolves inside that root.
 
-`runtime.stream(prompt)` yields `RuntimeEvent` objects. Python callables must be top-level importable functions. The worker can read system libraries, whole Python prefixes, tool source and declared data roots. Use `write_roots` for persistent outputs. Worker network access is disabled.
+`runtime.stream(prompt)` yields `RuntimeEvent` objects. Python callables must be top-level importable functions. The worker can read system libraries, whole Python prefixes, tool source and declared data roots. Use `write_roots` for persistent outputs.
+
+Each tool defaults to `network="deny"`. To grant one tool network access,
+pass `sandbox=SandboxPolicy(network="allow")` to that `PythonTool`. This shares
+the runtime's network namespace, including loopback and internal services.
+There is no destination filter. Only grant access to tools you trust with
+the data they can read. See [network permissions](docs/security.md#network-permissions).
 
 ## Concurrent tool calls
 

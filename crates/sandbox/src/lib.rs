@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use r_runtime_model::ToolCall;
+#[cfg(target_os = "linux")]
+use r_runtime_protocol::NetworkPolicy;
 use r_runtime_protocol::PythonToolSpec;
 use r_runtime_tools::{ToolError, ToolExecutor};
 use serde::{Deserialize, Serialize};
@@ -142,7 +144,8 @@ impl SandboxedPythonExecutor {
             bind_fds.push(std::os::fd::AsRawFd::as_raw_fd(&file));
             bind_files.push(file);
         }
-        let filter = seccomp_program().ok_or(SandboxError::SeccompUnavailable)?;
+        let network = tool.sandbox.network;
+        let filter = seccomp_program(network).ok_or(SandboxError::SeccompUnavailable)?;
         let filter_file = seccomp_file(&filter)?;
         let filter_fd = std::os::fd::AsRawFd::as_raw_fd(&filter_file);
         let mut command = Command::new(&self.bwrap);
@@ -152,8 +155,11 @@ impl SandboxedPythonExecutor {
             .arg("--new-session")
             .arg("--unshare-user")
             .arg("--unshare-pid")
-            .arg("--unshare-ipc")
-            .arg("--unshare-net")
+            .arg("--unshare-ipc");
+        if network != NetworkPolicy::Allow {
+            command.arg("--unshare-net");
+        }
+        command
             .arg("--clearenv")
             .arg("--ro-bind")
             .arg("/usr")
@@ -622,7 +628,7 @@ fn probe_bwrap(path: &Path) -> Result<(), SandboxError> {
 }
 
 #[cfg(target_os = "linux")]
-fn seccomp_program() -> Option<seccompiler::BpfProgram> {
+fn seccomp_program(network: NetworkPolicy) -> Option<seccompiler::BpfProgram> {
     use seccompiler::{
         SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
     };
@@ -649,10 +655,13 @@ fn seccomp_program() -> Option<seccompiler::BpfProgram> {
         .into_iter()
         .map(|nr| (nr as i64, vec![]))
         .collect::<BTreeMap<_, _>>();
-    let socket_families = [libc::AF_INET, libc::AF_INET6, libc::AF_PACKET];
+    let socket_families: &[i32] = match network {
+        NetworkPolicy::Deny => &[libc::AF_INET, libc::AF_INET6, libc::AF_PACKET],
+        NetworkPolicy::Allow => &[libc::AF_PACKET],
+    };
     let socket_rules = socket_families
-        .into_iter()
-        .map(|family| {
+        .iter()
+        .map(|&family| {
             SeccompRule::new(vec![SeccompCondition::new(
                 0,
                 SeccompCmpArgLen::Dword,
@@ -710,7 +719,7 @@ async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (Vec
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use r_runtime_protocol::{NetworkPolicy, SandboxPolicy};
+    use r_runtime_protocol::SandboxPolicy;
     use std::process::Command as StdCommand;
 
     fn python_config() -> Option<SandboxConfig> {
@@ -1116,7 +1125,7 @@ def read_text(path):
         std::fs::create_dir_all(&secret).unwrap();
         std::fs::write(
             package.join("runtime_fixture.py"),
-            "from pathlib import Path\nimport socket, subprocess, sys\ndef read_text(path): return Path(path).read_text()\ndef try_network():\n try:\n  with socket.create_connection(('1.1.1.1', 80), timeout=0.5): return False\n except OSError: return True\ndef child_can_read(path):\n p = subprocess.run([sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).read_text()', path], capture_output=True)\n return p.returncode == 0\n",
+            "from pathlib import Path\nimport subprocess, sys\ndef read_text(path): return Path(path).read_text()\ndef child_can_read(path):\n p = subprocess.run([sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).read_text()', path], capture_output=True)\n return p.returncode == 0\n",
         )
         .unwrap();
         let allowed_file = allowed.join("readme.txt");
@@ -1180,25 +1189,75 @@ def read_text(path):
             .await
             .unwrap();
         assert_eq!(child_result, Value::Bool(false));
+    }
 
-        let network_tool = PythonToolSpec {
-            name: "try_network".into(),
-            import_path: "runtime_fixture:try_network".into(),
-            input_schema: serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
-            ..spec(&package, &allowed)
-        };
-        let network_result = executor
-            .execute(
-                network_tool,
-                ToolCall {
-                    id: "call_network".into(),
-                    name: "try_network".into(),
-                    arguments: "{}".into(),
+    #[tokio::test]
+    async fn only_network_enabled_tool_can_connect_to_host_loopback() {
+        use std::{fs, net::TcpListener};
+        let package = tempfile::tempdir().unwrap();
+        fs::write(
+            package.path().join("runtime_fixture.py"),
+            r#"
+import os, socket
+
+def connect(port):
+    namespace = os.readlink("/proc/self/ns/net")
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+            return [namespace, client.getsockname()[1]]
+    except PermissionError:
+        return [namespace, "denied"]
+"#,
+        )
+        .unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host_net = fs::read_link("/proc/self/ns/net").unwrap();
+        let executor = SandboxedPythonExecutor::new(python_config().unwrap()).unwrap();
+        for network in [NetworkPolicy::Allow, NetworkPolicy::Deny] {
+            let name = format!("connect_{network:?}");
+            let tool = PythonToolSpec {
+                name: name.clone(),
+                import_path: "runtime_fixture:connect".into(),
+                import_roots: vec![package.path().to_string_lossy().into_owned()],
+                description: "Connect to a loopback listener".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"port": {"type": "integer"}},
+                    "required": ["port"]
+                }),
+                sandbox: SandboxPolicy {
+                    network,
+                    ..Default::default()
                 },
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(network_result, Value::Bool(true));
+                parallel_safe: false,
+            };
+            let request = ToolCall {
+                id: name.clone(),
+                name,
+                arguments: serde_json::json!({"port": port}).to_string(),
+            };
+            let result = executor
+                .execute(tool, request, CancellationToken::new())
+                .await
+                .unwrap();
+            let namespace = Path::new(result[0].as_str().unwrap());
+            match network {
+                NetworkPolicy::Allow => {
+                    assert_eq!(namespace, host_net);
+                    let (_, peer) = listener.accept().unwrap();
+                    assert_eq!(result[1], peer.port());
+                }
+                NetworkPolicy::Deny => {
+                    assert_ne!(namespace, host_net);
+                    assert_eq!(result[1], "denied");
+                    assert_eq!(
+                        listener.accept().unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                }
+            }
+        }
     }
 }

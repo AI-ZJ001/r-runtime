@@ -92,6 +92,11 @@ bubblewrap 环境下的集成测试验证隔离效果。
    Linux 集成测试通过真实 bubblewrap 同时启动三个 Python worker，核对返回值、批次耗时和
    子进程回收情况。保留 `parallel_safe=False` 默认值，因为未声明写目录也可能依赖其他调用
    的输出。对读取稳定输入等相互独立的工具，作者可显式设置 `parallel_safe=True`。
+2. **细粒度沙箱权限（已完成按工具配置网络访问）**。每个 `PythonToolSpec` 原本就有独立的
+   `SandboxPolicy`，按工具配置读写目录和资源限制。本阶段补齐网络策略的执行逻辑。默认
+   `network="deny"` 保留独立网络命名空间和 seccomp 对 IPv4、IPv6 套接字的限制。
+   显式设置 `network="allow"` 的工具共享运行时的网络命名空间，可访问回环服务和其他可达
+   地址。真实 bubblewrap 集成测试验证了两种策略的连接结果。当前不提供主机或端口白名单。
 
 ## 建议执行顺序
 

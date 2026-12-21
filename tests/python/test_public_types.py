@@ -26,9 +26,12 @@ class SandboxPolicyTests(unittest.TestCase):
         self.assertGreater(policy.timeout_ms, 0)
         self.assertGreater(policy.memory_limit_bytes, 0)
 
-    def test_rejects_network_allow_and_relative_roots(self):
-        with self.assertRaises(ValueError):
-            SandboxPolicy(network="allow")
+    def test_network_access_requires_explicit_allow(self):
+        self.assertEqual(SandboxPolicy(network="allow").network, "allow")
+        with self.assertRaisesRegex(ValueError, "network"):
+            SandboxPolicy(network="unknown")
+
+    def test_rejects_relative_roots_and_zero_timeout(self):
         with self.assertRaises(ValueError):
             SandboxPolicy(read_roots=("workspace",))
         with self.assertRaises(ValueError):
