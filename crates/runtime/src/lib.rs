@@ -33,7 +33,7 @@ fn init_tracing() {
 
 mod python_provider;
 
-type NativeRuntime = AgentRuntime<SandboxedPythonExecutor>;
+type NativeRuntime = AgentRuntime;
 
 #[derive(FromPyObject)]
 enum Provider {

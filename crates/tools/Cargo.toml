@@ -12,5 +12,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-jsonschema = "0.33"
+jsonschema = { version = "0.33", default-features = false }
 tracing.workspace = true

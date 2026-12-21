@@ -23,7 +23,7 @@ pub enum ToolError {
     InvalidCall(String),
     #[error("tool `{0}` is not registered")]
     UnknownTool(String),
-    #[error("tool `{0}` timed out. Check SandboxPolicy.timeout_ms and the work requested")]
+    #[error("tool `{0}` timed out. Check the configured timeout_ms and the work requested")]
     Timeout(String),
     #[error("tool `{0}` was cancelled")]
     Cancelled(String),
@@ -72,52 +72,43 @@ impl ToolRegistry {
             .ok_or_else(|| ToolError::UnknownTool(name.to_owned()))
     }
 
-    pub fn model_definitions(&self) -> Vec<ToolDefinition> {
-        let mut tools: Vec<_> = self
-            .entries
-            .values()
-            .map(|spec| ToolDefinition {
-                name: spec.name.clone(),
-                description: spec.description.clone(),
-                parameters: spec.input_schema.clone(),
-            })
-            .collect();
-        tools.sort_by(|a, b| a.name.cmp(&b.name));
-        tools
-    }
-
-    pub fn validate_call(&self, call: &ToolCall) -> Result<(PythonToolSpec, Value), ToolError> {
-        if call.id.is_empty() || call.id.len() > 256 {
-            return Err(ToolError::InvalidCall(
-                "tool call ID must contain 1 to 256 bytes".to_owned(),
-            ));
-        }
-        if call.arguments.len() > 1024 * 1024 {
-            return Err(ToolError::InvalidCall(
-                "tool arguments exceed 1 MiB".to_owned(),
-            ));
-        }
-        let spec = self.get(&call.name)?.clone();
-        let arguments: Value = serde_json::from_str(&call.arguments)
-            .map_err(|_| ToolError::InvalidCall("arguments are not valid JSON".to_owned()))?;
-        let validator = validator_for(&spec.input_schema)
-            .map_err(|_| ToolError::InvalidRegistration("invalid input schema".to_owned()))?;
-        if validator.is_valid(&arguments) {
-            Ok((spec, arguments))
-        } else {
-            Err(ToolError::InvalidCall(format!(
-                "arguments do not match the schema for `{}`",
-                call.name
-            )))
-        }
+    #[cfg(test)]
+    fn validate_call(&self, call: &ToolCall) -> Result<Value, ToolError> {
+        validate_call(
+            call,
+            &validator_for(&self.get(&call.name)?.input_schema).unwrap(),
+        )
     }
 }
 
-fn validate_spec(spec: &PythonToolSpec) -> Result<(), ToolError> {
-    if spec.name.is_empty()
-        || spec.name.len() > 128
-        || !spec
-            .name
+fn validate_call(call: &ToolCall, validator: &jsonschema::Validator) -> Result<Value, ToolError> {
+    if call.id.is_empty() || call.id.len() > 256 {
+        return Err(ToolError::InvalidCall(
+            "tool call ID must contain 1 to 256 bytes".to_owned(),
+        ));
+    }
+    if call.arguments.len() > 1024 * 1024 {
+        return Err(ToolError::InvalidCall(
+            "tool arguments exceed 1 MiB".to_owned(),
+        ));
+    }
+
+    let arguments: Value = serde_json::from_str(&call.arguments)
+        .map_err(|_| ToolError::InvalidCall("arguments are not valid JSON".to_owned()))?;
+    if validator.is_valid(&arguments) {
+        Ok(arguments)
+    } else {
+        Err(ToolError::InvalidCall(format!(
+            "arguments do not match the schema for `{}`",
+            call.name
+        )))
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), ToolError> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
@@ -125,6 +116,11 @@ fn validate_spec(spec: &PythonToolSpec) -> Result<(), ToolError> {
             "tool name must match [A-Za-z0-9_-]{1,128}".to_owned(),
         ));
     }
+    Ok(())
+}
+
+fn validate_spec(spec: &PythonToolSpec) -> Result<(), ToolError> {
+    validate_name(&spec.name)?;
     if spec.import_path.len() > 1024 || spec.import_path.split_once(':').is_none() {
         return Err(ToolError::InvalidRegistration(
             "tool import_path must be module.path:function".to_owned(),
@@ -145,17 +141,102 @@ fn validate_spec(spec: &PythonToolSpec) -> Result<(), ToolError> {
     Ok(())
 }
 
-pub struct ToolScheduler<E> {
+/// The original source name is frozen alongside the provider-facing definition.
+#[derive(Clone)]
+pub struct SourceTool {
+    pub definition: ToolDefinition,
+    pub original_name: String,
+    pub timeout_ms: u64,
+    pub parallel_safe: bool,
+}
+
+#[async_trait]
+pub trait ToolSource: Send + Sync + 'static {
+    async fn list(&self) -> Result<Vec<SourceTool>, ToolError>;
+    async fn call(
+        &self,
+        original_name: &str,
+        call: ToolCall,
+        arguments: Value,
+        cancellation: CancellationToken,
+    ) -> Result<Value, ToolError>;
+}
+
+struct PythonSource {
     registry: ToolRegistry,
-    executor: Arc<E>,
+    executor: Arc<dyn ToolExecutor>,
+}
+
+#[async_trait]
+impl ToolSource for PythonSource {
+    async fn list(&self) -> Result<Vec<SourceTool>, ToolError> {
+        Ok(self
+            .registry
+            .entries
+            .values()
+            .map(|spec| SourceTool {
+                original_name: spec.name.clone(),
+                definition: ToolDefinition {
+                    name: spec.name.clone(),
+                    description: spec.description.clone(),
+                    parameters: spec.input_schema.clone(),
+                },
+                timeout_ms: spec.sandbox.timeout_ms,
+                parallel_safe: spec.parallel_safe,
+            })
+            .collect())
+    }
+    async fn call(
+        &self,
+        name: &str,
+        call: ToolCall,
+        _: Value,
+        cancellation: CancellationToken,
+    ) -> Result<Value, ToolError> {
+        self.executor
+            .execute(self.registry.get(name)?.clone(), call, cancellation)
+            .await
+    }
+}
+
+struct Entry {
+    validator: jsonschema::Validator,
+    source: Arc<dyn ToolSource>,
+    tool: SourceTool,
+}
+
+/// Immutable routing table for one model turn and its resulting batch.
+#[derive(Default)]
+pub struct ToolCatalog {
+    entries: std::collections::BTreeMap<String, Arc<Entry>>,
+}
+impl ToolCatalog {
+    pub fn model_definitions(&self) -> Vec<ToolDefinition> {
+        self.entries
+            .values()
+            .map(|e| e.tool.definition.clone())
+            .collect()
+    }
+    fn resolve(&self, call: &ToolCall) -> Result<(Arc<Entry>, Value), ToolError> {
+        let entry = self
+            .entries
+            .get(&call.name)
+            .ok_or_else(|| ToolError::UnknownTool(call.name.clone()))?;
+        let args = validate_call(call, &entry.validator)?;
+        Ok((entry.clone(), args))
+    }
+}
+
+pub struct ToolScheduler {
+    sources: Vec<Arc<dyn ToolSource>>,
     permits: Arc<Semaphore>,
     max_concurrency: usize,
 }
 
-impl<E: ToolExecutor> ToolScheduler<E> {
+impl ToolScheduler {
     pub fn new(
         registry: ToolRegistry,
-        executor: Arc<E>,
+        executor: Arc<dyn ToolExecutor>,
         max_concurrency: usize,
     ) -> Result<Self, ToolError> {
         if !(1..=1024).contains(&max_concurrency) {
@@ -164,15 +245,48 @@ impl<E: ToolExecutor> ToolScheduler<E> {
             ));
         }
         Ok(Self {
-            registry,
-            executor,
+            sources: vec![Arc::new(PythonSource { registry, executor })],
             permits: Arc::new(Semaphore::new(max_concurrency)),
             max_concurrency,
         })
     }
 
-    pub fn registry(&self) -> &ToolRegistry {
-        &self.registry
+    pub fn add_source(&mut self, source: Arc<dyn ToolSource>) {
+        self.sources.push(source);
+    }
+
+    pub async fn snapshot(&self) -> Result<ToolCatalog, ToolError> {
+        let mut catalog = ToolCatalog::default();
+        for source in &self.sources {
+            for tool in source.list().await? {
+                let name = tool.definition.name.clone();
+                validate_name(&name)?;
+                if !(1..=600_000).contains(&tool.timeout_ms) {
+                    return Err(ToolError::InvalidRegistration(
+                        "invalid tool timeout".into(),
+                    ));
+                }
+                let validator = validator_for(&tool.definition.parameters)
+                    .map_err(|_| ToolError::InvalidRegistration("invalid input schema".into()))?;
+                if catalog
+                    .entries
+                    .insert(
+                        name.clone(),
+                        Arc::new(Entry {
+                            validator,
+                            source: source.clone(),
+                            tool,
+                        }),
+                    )
+                    .is_some()
+                {
+                    return Err(ToolError::InvalidRegistration(format!(
+                        "duplicate tool name: {name}"
+                    )));
+                }
+            }
+        }
+        Ok(catalog)
     }
 
     #[tracing::instrument(skip(self, calls, cancellation), fields(call_count = calls.len(), max_concurrency = self.max_concurrency))]
@@ -195,23 +309,33 @@ impl<E: ToolExecutor> ToolScheduler<E> {
         calls: Vec<ToolCall>,
         cancellation: CancellationToken,
     ) -> Result<Vec<(ToolCall, Result<Value, ToolError>, u64)>, ToolError> {
+        let catalog = self.snapshot().await?;
+        self.execute_snapshot(&catalog, calls, cancellation).await
+    }
+
+    pub async fn execute_snapshot(
+        &self,
+        catalog: &ToolCatalog,
+        calls: Vec<ToolCall>,
+        cancellation: CancellationToken,
+    ) -> Result<Vec<(ToolCall, Result<Value, ToolError>, u64)>, ToolError> {
         let mut results = Vec::with_capacity(calls.len());
         let mut pending = JoinSet::<(usize, ToolCall, Result<Value, ToolError>, u64)>::new();
         let mut parallel_results = Vec::<(usize, ToolCall, Result<Value, ToolError>, u64)>::new();
 
         for (index, call) in calls.into_iter().enumerate() {
-            let spec = match self.registry.validate_call(&call) {
-                Ok((spec, _)) => spec,
+            let (entry, arguments) = match catalog.resolve(&call) {
+                Ok(pair) => pair,
                 Err(error) => {
                     results.push((index, call, Err(error), 0));
                     continue;
                 }
             };
-            if !spec.parallel_safe {
+            if !entry.tool.parallel_safe {
                 drain_parallel(&mut pending, &mut parallel_results).await?;
                 let start = Instant::now();
                 let result = self
-                    .execute_one(spec, call.clone(), cancellation.child_token())
+                    .execute_one(entry, arguments, call.clone(), cancellation.child_token())
                     .await;
                 let (result, _) = result;
                 results.push((index, call, result, start.elapsed().as_millis() as u64));
@@ -229,11 +353,11 @@ impl<E: ToolExecutor> ToolScheduler<E> {
                 .acquire_owned()
                 .await
                 .map_err(|e| ToolError::Join(e.to_string()))?;
-            let executor = Arc::clone(&self.executor);
+
             let token = cancellation.child_token();
             pending.spawn(async move {
                 let _permit = permit;
-                let result = execute_call(executor.as_ref(), spec, call.clone(), token).await;
+                let result = execute_call(entry, arguments, call.clone(), token).await;
                 let elapsed_ms = call_started.elapsed().as_millis() as u64;
                 (index, call, result, elapsed_ms)
             });
@@ -247,39 +371,37 @@ impl<E: ToolExecutor> ToolScheduler<E> {
             .collect())
     }
 
-    #[tracing::instrument(skip(self, spec, call, cancellation), fields(tool = %spec.name, tool_call_id = %call.id))]
     async fn execute_one(
         &self,
-        spec: PythonToolSpec,
+        entry: Arc<Entry>,
+        arguments: Value,
         call: ToolCall,
         cancellation: CancellationToken,
     ) -> (Result<Value, ToolError>, u64) {
-        let permit = match Arc::clone(&self.permits).acquire_owned().await {
+        let _permit = match self.permits.acquire().await {
             Ok(permit) => permit,
             Err(error) => return (Err(ToolError::Join(error.to_string())), 0),
         };
         let start = Instant::now();
-        let result = execute_call(self.executor.as_ref(), spec, call, cancellation).await;
-        drop(permit);
+        let result = execute_call(entry, arguments, call, cancellation).await;
         (result, start.elapsed().as_millis() as u64)
     }
 }
 
-#[tracing::instrument(skip(executor, spec, call, cancellation), fields(tool = %spec.name, tool_call_id = %call.id))]
-async fn execute_call<E: ToolExecutor>(
-    executor: &E,
-    spec: PythonToolSpec,
+#[tracing::instrument(skip_all,fields(tool = %call.name, tool_call_id = %call.id))]
+async fn execute_call(
+    entry: Arc<Entry>,
+    arguments: Value,
     call: ToolCall,
     cancellation: CancellationToken,
 ) -> Result<Value, ToolError> {
-    let name = spec.name.clone();
-    let deadline = Duration::from_millis(spec.sandbox.timeout_ms);
+    let name = call.name.clone();
+    let deadline = Duration::from_millis(entry.tool.timeout_ms);
     tokio::select! {
-        // Draining a cancelled batch must not start queued calls.
         biased;
         _ = cancellation.cancelled() => Err(ToolError::Cancelled(name)),
-        result = timeout(deadline, executor.execute(spec, call, cancellation.clone())) => {
-            result.map_err(|_| ToolError::Timeout(name))?
+        result = timeout(deadline,entry.source.call(&entry.tool.original_name,call,arguments,cancellation.clone())) => {
+            result.map_err(|_|ToolError::Timeout(name))?
         }
     }
 }
@@ -351,7 +473,16 @@ mod tests {
         ])
         .unwrap();
         let recorder = Arc::new(Recorder::default());
-        let scheduler = ToolScheduler::new(registry, recorder.clone(), 2).unwrap();
+        let mut scheduler = ToolScheduler::new(registry, recorder.clone(), 2).unwrap();
+        scheduler.add_source(Arc::new(PythonSource {
+            executor: recorder.clone(),
+            registry: ToolRegistry::new(vec![PythonToolSpec {
+                name: "other".into(),
+                parallel_safe: true,
+                ..spec()
+            }])
+            .unwrap(),
+        }));
         let calls = names
             .iter()
             .enumerate()
@@ -376,7 +507,15 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_calls_overlap_up_to_the_concurrency_limit() {
-        let events = record_batch(&["read_text"; 6]).await;
+        let events = record_batch(&[
+            "read_text",
+            "other",
+            "other",
+            "read_text",
+            "other",
+            "read_text",
+        ])
+        .await;
         let mut active = 0;
         let mut peak = 0;
         for (_, started) in events {
@@ -389,8 +528,7 @@ mod tests {
 
     #[tokio::test]
     async fn serial_call_separates_parallel_groups() {
-        let events =
-            record_batch(&["read_text", "read_text", "serial", "read_text", "read_text"]).await;
+        let events = record_batch(&["other", "read_text", "serial", "other", "read_text"]).await;
         assert!(events[..4].iter().all(|(id, _)| id == "0" || id == "1"));
         assert_eq!(events[4..6], [("2".into(), true), ("2".into(), false)]);
         assert!(events[6..].iter().all(|(id, _)| id == "3" || id == "4"));
@@ -455,5 +593,75 @@ mod tests {
                 .all(|(_, result, _)| matches!(result, Err(ToolError::Cancelled(_))))
         );
         assert!(recorder.events.lock().unwrap().is_empty());
+    }
+
+    struct ChangingSource(Mutex<String>);
+
+    #[async_trait]
+    impl ToolSource for ChangingSource {
+        async fn list(&self) -> Result<Vec<SourceTool>, ToolError> {
+            let name = self.0.lock().unwrap().clone();
+            Ok(vec![SourceTool {
+                original_name: name.clone(),
+                definition: ToolDefinition {
+                    name,
+                    description: String::new(),
+                    parameters: serde_json::json!({"type":"object"}),
+                },
+                parallel_safe: false,
+                timeout_ms: 1000,
+            }])
+        }
+        async fn call(
+            &self,
+            name: &str,
+            _: ToolCall,
+            _: Value,
+            _: CancellationToken,
+        ) -> Result<Value, ToolError> {
+            Ok(Value::String(name.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn catalogs_freeze_each_source_and_reject_conflicts() {
+        let mut scheduler = ToolScheduler::new(
+            ToolRegistry::new(vec![spec()]).unwrap(),
+            Arc::new(Recorder::default()),
+            1,
+        )
+        .unwrap();
+        let source = Arc::new(ChangingSource(Mutex::new("a".into())));
+        scheduler.add_source(source.clone());
+        let first = scheduler.snapshot().await.unwrap();
+        *source.0.lock().unwrap() = "z".into();
+        let second = scheduler.snapshot().await.unwrap();
+        let names = |c: &ToolCatalog| {
+            c.model_definitions()
+                .into_iter()
+                .map(|d| d.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&first), ["a", "read_text"]);
+        assert_eq!(names(&second), ["read_text", "z"]);
+        let call = ToolCall {
+            id: "1".into(),
+            name: "a".into(),
+            arguments: "{}".into(),
+        };
+        assert!(matches!(
+            second.resolve(&call),
+            Err(ToolError::UnknownTool(_))
+        ));
+        let results = scheduler
+            .execute_snapshot(&first, vec![call], CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(results[0].1.as_ref().unwrap(), "a");
+        *source.0.lock().unwrap() = "read_text".into();
+        assert!(matches!(
+            scheduler.snapshot().await,
+            Err(ToolError::InvalidRegistration(_))
+        ));
     }
 }

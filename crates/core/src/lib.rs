@@ -8,7 +8,7 @@ use r_runtime_model::{
 };
 use r_runtime_protocol::ModelTokenUsage;
 use r_runtime_protocol::{RunResult, RuntimeConfig, RuntimeEvent, ToolFailure};
-use r_runtime_tools::{ToolError, ToolExecutor, ToolScheduler};
+use r_runtime_tools::{ToolCatalog, ToolError, ToolScheduler};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -151,16 +151,16 @@ impl RuntimeError {
     }
 }
 
-pub struct AgentRuntime<E> {
+pub struct AgentRuntime {
     model: Arc<dyn ModelProvider>,
-    scheduler: ToolScheduler<E>,
+    scheduler: ToolScheduler,
     config: RuntimeConfig,
 }
 
-impl<E: ToolExecutor> AgentRuntime<E> {
+impl AgentRuntime {
     pub fn new(
         model: Arc<dyn ModelProvider>,
-        scheduler: ToolScheduler<E>,
+        scheduler: ToolScheduler,
         config: RuntimeConfig,
     ) -> Self {
         Self {
@@ -232,14 +232,7 @@ impl<E: ToolExecutor> AgentRuntime<E> {
         )
         .await?;
 
-        let tools = self.scheduler.registry().model_definitions();
-        let tool_tokens = serde_json::to_string(&tools)
-            .map_err(|err| ModelError::Protocol(err.to_string()))?
-            .chars()
-            .count()
-            .div_ceil(4);
-        let budget = self.config.max_context_tokens.saturating_sub(tool_tokens);
-
+        let mut pending_catalog = None;
         loop {
             if cancellation.is_cancelled() {
                 return Err(RuntimeError::Cancelled(Box::new(state)));
@@ -262,12 +255,30 @@ impl<E: ToolExecutor> AgentRuntime<E> {
                     Box::new(state),
                 ));
             }
+            // A resumed pending batch is validated against the current runtime.
+            let snapshot = match pending_catalog.take() {
+                Some(snapshot) => snapshot,
+                None => tokio::select! {
+                    biased;
+                    _=cancellation.cancelled()=>return Err(RuntimeError::Cancelled(Box::new(state))),
+                    result=self.scheduler.snapshot()=>result?,
+                },
+            };
             if let Some(assistant) = pending {
                 let calls = assistant.tool_calls.clone();
-                self.execute_tools(&mut state, calls, &events, &cancellation)
+                self.execute_tools(&snapshot, &mut state, calls, &events, &cancellation)
                     .await?;
                 continue;
             }
+            let tools = snapshot.model_definitions();
+            let tool_tokens = serde_json::to_string(&tools)
+                .map_err(|err| ModelError::Protocol(err.to_string()))?
+                .chars()
+                .count()
+                .div_ceil(4);
+            let budget = self.config.max_context_tokens.saturating_sub(tool_tokens);
+
+            pending_catalog = Some(snapshot);
             let turn = state.turns + 1;
             emit(&events, RuntimeEvent::ModelStarted { turn }).await?;
             let turn_started = Instant::now();
@@ -358,6 +369,7 @@ impl<E: ToolExecutor> AgentRuntime<E> {
 
     async fn execute_tools(
         &self,
+        snapshot: &ToolCatalog,
         state: &mut RunCheckpoint,
         tool_calls: Vec<ToolCall>,
         events: &mpsc::Sender<RuntimeEvent>,
@@ -377,7 +389,7 @@ impl<E: ToolExecutor> AgentRuntime<E> {
         // Let the scheduler return completed results even if cancellation interrupts the batch.
         let results = self
             .scheduler
-            .execute_batch_timed(tool_calls, cancellation.child_token())
+            .execute_snapshot(snapshot, tool_calls, cancellation.child_token())
             .await?;
         for (call, result, duration_ms) in results {
             let (content, error) = match result {
@@ -633,7 +645,7 @@ mod tests {
         .unwrap()
     }
 
-    fn scheduler_with(timeout_ms: u64) -> ToolScheduler<TestExecutor> {
+    fn scheduler_with(timeout_ms: u64) -> ToolScheduler {
         ToolScheduler::new(registry(timeout_ms), Arc::new(TestExecutor), 2).unwrap()
     }
 
@@ -668,7 +680,7 @@ mod tests {
         }
     }
 
-    fn scheduler() -> ToolScheduler<TestExecutor> {
+    fn scheduler() -> ToolScheduler {
         scheduler_with(SandboxPolicy::default().timeout_ms)
     }
 
