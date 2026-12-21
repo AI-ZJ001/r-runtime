@@ -58,6 +58,38 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "DEEPSEEK_API_KEY"):
                 r_runtime.Runtime()
 
+    @patch.dict(os.environ, {"DEEPSEEK_API_KEY": "d-key", "OPENAI_API_KEY": "o-key"}, clear=True)
+    def test_fallback_provider_list_validation_and_forwarding(self):
+        with patch.object(r_runtime, "_native", create=True) as native:
+            entries = [("deepseek", "deepseek-flash"), ("openai", "gpt-4o-mini")]
+            r_runtime.Runtime(provider=entries)
+            args = native.NativeRuntime.call_args.args
+            self.assertEqual(args[5], entries)
+            self.assertEqual(json.loads(args[0])["model"], "deepseek-flash")
+            for invalid in (
+                [],
+                ["deepseek", "gpt-4o-mini"],
+                [("deepseek",)],
+                [("deepseek", "")],
+                [("unknown", "m")],
+            ):
+                with self.assertRaises(ValueError):
+                    r_runtime.Runtime(provider=invalid)
+            with self.assertRaisesRegex(ValueError, "model"):
+                r_runtime.Runtime(provider=entries, model="other")
+        with (
+            patch.dict(os.environ, {"DEEPSEEK_API_KEY": "d-key"}, clear=True),
+            patch.object(r_runtime, "_native", create=True),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "OPENAI_API_KEY"):
+                r_runtime.Runtime(provider=entries)
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "o-key"}, clear=True),
+            patch.object(r_runtime, "_native", create=True),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "DEEPSEEK_API_KEY"):
+                r_runtime.Runtime(provider=entries)
+
     def test_includes_both_interpreter_and_virtual_environment_roots(self):
         with tempfile.TemporaryDirectory() as base, tempfile.TemporaryDirectory() as venv:
             with (

@@ -92,6 +92,25 @@ and a redacted reason.
 Tool timeouts are never retried automatically. They are returned to the model
 as a tool_timeout error result so it can adjust or choose another tool.
 
+## Ordered provider fallback
+
+Pass a nonempty list of native `(provider, model)` pairs in priority order.
+Set each provider's API key in the environment and omit the separate `model`
+argument. A single provider string and Python adapters still work as before.
+
+```python
+runtime = Runtime(provider=[("deepseek", "deepseek-flash"), ("openai", "gpt-4o-mini")])
+```
+
+`FallbackModelProvider` starts each turn at the first entry. A retryable error
+opening the request or polling its first item sends the same conversation,
+including retained tool results, to the next provider using its own model.
+Each switch emits `provider_failed_over` with `turn`, `from_provider`,
+`to_provider` and a redacted `reason`. After the first model event the choice
+is final for that turn. If the list is exhausted, the last error reaches the
+retry policy. Each retry starts the list again. Set `max_model_retries=0`
+for a single pass through the list.
+
 ## Public Python API
 
 The frozen type set is `r_runtime.__all__`.

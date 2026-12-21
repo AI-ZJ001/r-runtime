@@ -3,7 +3,8 @@ use std::time::Instant;
 
 use futures::StreamExt;
 use r_runtime_model::{
-    Message, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelStream, Role, ToolCall,
+    Message, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelStream, OnFailover, Role,
+    ToolCall,
 };
 use r_runtime_protocol::ModelTokenUsage;
 use r_runtime_protocol::{RunResult, RuntimeConfig, RuntimeEvent};
@@ -283,9 +284,27 @@ impl<E: ToolExecutor> AgentRuntime<E> {
         cancellation: CancellationToken,
     ) -> Result<ModelStream, RuntimeError> {
         let max_attempts = self.config.max_model_retries.saturating_add(1).max(1);
+        let on_failover: &OnFailover<'_> = &|change| {
+            Box::pin(async move {
+                emit(
+                    events,
+                    RuntimeEvent::ProviderFailedOver {
+                        turn,
+                        from_provider: change.from_provider,
+                        to_provider: change.to_provider,
+                        reason: change.reason,
+                    },
+                )
+                .await
+                .map_err(|err| ModelError::Protocol(err.to_string()))
+            })
+        };
         for attempt in 1..=max_attempts {
             let model_span = tracing::info_span!("model_call", turn, attempt);
-            let result = self.start_turn(request).instrument(model_span).await;
+            let result = self
+                .start_turn(request, on_failover)
+                .instrument(model_span)
+                .await;
             match result {
                 Ok(stream) => return Ok(stream),
                 Err(error) if error.is_retryable() && attempt < max_attempts => {
@@ -316,19 +335,15 @@ impl<E: ToolExecutor> AgentRuntime<E> {
         unreachable!("max_model_retries always permits at least one model attempt")
     }
 
-    async fn start_turn(&self, request: &mut ModelRequest) -> Result<ModelStream, ModelError> {
-        // Some providers report request errors on the first poll. Never replay visible deltas.
-        let open = async |request| -> Result<ModelStream, ModelError> {
-            let mut stream = Box::pin(self.model.stream(request).await?.peekable());
-            if let Some(Err(error)) = stream.as_mut().peek().await {
-                return Err(error.clone());
-            }
-            Ok(stream as ModelStream)
-        };
-        match open(request.clone()).await {
+    async fn start_turn(
+        &self,
+        request: &mut ModelRequest,
+        on_failover: &OnFailover<'_>,
+    ) -> Result<ModelStream, ModelError> {
+        match self.model.open(request.clone(), on_failover).await {
             Err(error) if error.is_context_limit() => {
                 trim_history(&mut request.messages, 0);
-                open(request.clone()).await
+                self.model.open(request.clone(), on_failover).await
             }
             result => result,
         }
@@ -399,7 +414,8 @@ mod tests {
     use async_trait::async_trait;
     use futures::stream;
     use r_runtime_model::{
-        ModelError, ModelEvent, ModelProvider, ModelRequest, ModelResult, ModelStream, ToolCall,
+        FallbackModelProvider, FallbackTarget, ModelError, ModelEvent, ModelProvider, ModelRequest,
+        ModelResult, ModelStream, ToolCall,
     };
     use r_runtime_protocol::{PythonToolSpec, SandboxPolicy};
     use r_runtime_tools::{ToolError, ToolExecutor, ToolRegistry, ToolScheduler};
@@ -664,9 +680,11 @@ mod tests {
         ));
         assert_eq!(provider.requests.lock().unwrap().len(), 1);
         let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
-        assert!(!events
-            .iter()
-            .any(|event| matches!(event, RuntimeEvent::ModelRetrying { .. })));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RuntimeEvent::ModelRetrying { .. }))
+        );
     }
 
     #[tokio::test]
@@ -724,8 +742,11 @@ mod tests {
             ])),
             requests: Mutex::default(),
         });
-        let runtime =
-            AgentRuntime::new(provider.clone(), scheduler_with(5), RuntimeConfig::default());
+        let runtime = AgentRuntime::new(
+            provider.clone(),
+            scheduler_with(5),
+            RuntimeConfig::default(),
+        );
         let (sender, mut receiver) = mpsc::channel(64);
         let result = runtime
             .run("read a.txt".into(), CancellationToken::new(), sender)
@@ -737,12 +758,71 @@ mod tests {
         assert_eq!(requests.len(), 2);
         let tool_message = requests[1].messages.last().unwrap();
         assert_eq!(tool_message.tool_call_id.as_deref(), Some("slow"));
-        let content: Value = serde_json::from_str(tool_message.content.as_deref().unwrap()).unwrap();
+        let content: Value =
+            serde_json::from_str(tool_message.content.as_deref().unwrap()).unwrap();
         assert_eq!(content["error"]["type"], "tool_timeout");
         let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, RuntimeEvent::ToolFinished { .. })));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RuntimeEvent::ToolFinished { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_failover_emits_event_and_uses_next_model() {
+        let primary = Arc::new(QueueProvider {
+            turns: Mutex::new(VecDeque::from([Err(ModelError::Http {
+                status: 429,
+                message: "rate limited".into(),
+            })])),
+            requests: Mutex::default(),
+        });
+        let backup = Arc::new(QueueProvider {
+            turns: Mutex::new(VecDeque::from([Ok(vec![
+                ModelEvent::TextDelta("from backup".into()),
+                completed(),
+            ])])),
+            requests: Mutex::default(),
+        });
+        let provider = Arc::new(
+            FallbackModelProvider::new(vec![
+                FallbackTarget {
+                    name: "primary".into(),
+                    model: "model-a".into(),
+                    provider: primary.clone() as Arc<dyn ModelProvider>,
+                },
+                FallbackTarget {
+                    name: "backup".into(),
+                    model: "model-b".into(),
+                    provider: backup.clone() as Arc<dyn ModelProvider>,
+                },
+            ])
+            .unwrap(),
+        );
+        let runtime = AgentRuntime::new(provider, scheduler(), RuntimeConfig::default());
+        let (sender, mut receiver) = mpsc::channel(64);
+        let result = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await
+            .unwrap();
+        assert_eq!(result.text, "from backup");
+        assert_eq!(primary.requests.lock().unwrap().len(), 1);
+        assert_eq!(backup.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            backup.requests.lock().unwrap()[0].model.as_deref(),
+            Some("model-b")
+        );
+        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::ProviderFailedOver {
+                turn: 1,
+                from_provider,
+                to_provider,
+                reason,
+            } if from_provider == "primary" && to_provider == "backup" && reason == "HTTP 429"
+        )));
     }
 
     #[tokio::test]

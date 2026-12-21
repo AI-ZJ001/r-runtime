@@ -6,7 +6,9 @@ use pyo3::{
     prelude::*,
 };
 use r_runtime_core::AgentRuntime;
-use r_runtime_model::{DeepSeekProvider, ModelProvider, OpenAIProvider};
+use r_runtime_model::{
+    DeepSeekProvider, FallbackModelProvider, FallbackTarget, ModelProvider, OpenAIProvider,
+};
 use r_runtime_protocol::{PythonToolSpec, RuntimeConfig, RuntimeEvent};
 use r_runtime_sandbox::{SandboxConfig, SandboxedPythonExecutor};
 use r_runtime_tools::{ToolRegistry, ToolScheduler};
@@ -33,6 +35,26 @@ mod python_provider;
 
 type NativeRuntime = AgentRuntime<SandboxedPythonExecutor>;
 
+#[derive(FromPyObject)]
+enum Provider {
+    Single(String),
+    Fallback(Vec<(String, String)>),
+}
+
+fn native_provider(name: &str, model: &str) -> PyResult<Arc<dyn ModelProvider>> {
+    validate_model(model).map_err(PyValueError::new_err)?;
+    match name {
+        "openai" => Ok(Arc::new(
+            OpenAIProvider::from_env(model)
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
+        )),
+        "deepseek" => Ok(Arc::new(
+            DeepSeekProvider::from_env().map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
+        )),
+        _ => Err(PyValueError::new_err("invalid provider")),
+    }
+}
+
 #[pyclass(name = "NativeRuntime", module = "r_runtime._native")]
 struct PyNativeRuntime {
     inner: Arc<NativeRuntime>,
@@ -41,14 +63,14 @@ struct PyNativeRuntime {
 #[pymethods]
 impl PyNativeRuntime {
     #[new]
-    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider="deepseek"))]
+    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider=Provider::Single("deepseek".into())))]
     fn new(
         config_json: &str,
         tools_json: &str,
         python_executable: &str,
         python_roots_json: &str,
         model_adapter: Option<Py<PyAny>>,
-        provider: &str,
+        provider: Provider,
     ) -> PyResult<Self> {
         init_tracing();
         let config: RuntimeConfig = serde_json::from_str(config_json)
@@ -59,17 +81,24 @@ impl PyNativeRuntime {
         let python_roots: Vec<std::path::PathBuf> = serde_json::from_str(python_roots_json)
             .map_err(|err| PyValueError::new_err(format!("invalid Python runtime roots: {err}")))?;
         let provider: Arc<dyn ModelProvider> = match (model_adapter, provider) {
-            (Some(adapter), "deepseek") => {
+            (Some(adapter), Provider::Single(name)) if name == "deepseek" => {
                 Arc::new(python_provider::PythonModelProvider::new(adapter))
             }
-            (None, "openai") => Arc::new(
-                OpenAIProvider::from_env(&config.model)
-                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
-            ),
-            (None, "deepseek") => Arc::new(
-                DeepSeekProvider::from_env()
-                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
-            ),
+            (None, Provider::Single(name)) => native_provider(&name, &config.model)?,
+            (None, Provider::Fallback(entries)) => {
+                let mut targets = Vec::with_capacity(entries.len());
+                for (name, model) in entries {
+                    targets.push(FallbackTarget {
+                        provider: native_provider(&name, &model)?,
+                        name,
+                        model,
+                    });
+                }
+                Arc::new(
+                    FallbackModelProvider::new(targets)
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?,
+                )
+            }
             _ => {
                 return Err(PyValueError::new_err(
                     "invalid provider or adapter combination",
@@ -124,10 +153,15 @@ impl PyNativeRuntime {
     }
 }
 
-fn validate_config(config: &RuntimeConfig) -> Result<(), String> {
-    if config.model.trim().is_empty() || config.model.len() > 256 {
+fn validate_model(model: &str) -> Result<(), String> {
+    if model.trim().is_empty() || model.len() > 256 {
         return Err("model must contain 1 to 256 characters".into());
     }
+    Ok(())
+}
+
+fn validate_config(config: &RuntimeConfig) -> Result<(), String> {
+    validate_model(&config.model)?;
     if !(1..=1000).contains(&config.max_turns) {
         return Err("max_turns must be between 1 and 1000".into());
     }

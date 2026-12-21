@@ -20,7 +20,7 @@ class Runtime:
         *,
         tools: Iterable[PythonTool] = (),
         model: str | object | None = None,
-        provider: str = "deepseek",
+        provider: str | list[tuple[str, str]] = "deepseek",
         system_prompt: str | None = None,
         max_context_tokens: int = 32_768,
         max_model_retries: int = 2,
@@ -33,14 +33,28 @@ class Runtime:
     ) -> None:
         from . import _native
 
+        if isinstance(provider, list):
+            if model is not None:
+                raise ValueError("specify model names only in the provider list")
+            if not provider or any(
+                not isinstance(entry, tuple) or len(entry) != 2
+                or not isinstance(entry[1], str) or not entry[1].strip()
+                for entry in provider
+            ):
+                raise ValueError("provider must be a nonempty list of (provider, model) pairs")
+            model = provider[0][1]
+            names = [name for name, _ in provider]
+        else:
+            names = [provider]
+            if provider == "openai" and (not isinstance(model, str) or not model.strip()):
+                raise ValueError("provider='openai' requires a model name")
         model_adapter = None if model is None or isinstance(model, str) else PythonModelBridge(model)
-        if provider not in ("deepseek", "openai"):
-            raise ValueError("provider must be deepseek or openai")
-        if provider == "openai" and (not isinstance(model, str) or not model.strip()):
-            raise ValueError("provider='openai' requires a model name")
-        key = f"{provider.upper()}_API_KEY"
-        if model_adapter is None and not os.environ.get(key):
-            raise builtins.RuntimeError(f"{key} must be set before creating Runtime")
+        for name in names:
+            if name not in ("deepseek", "openai"):
+                raise ValueError("provider must be deepseek or openai")
+            key = f"{name.upper()}_API_KEY"
+            if model_adapter is None and not os.environ.get(key):
+                raise builtins.RuntimeError(f"{key} must be set before creating Runtime")
         if max_context_tokens <= 0:
             raise ValueError("max_context_tokens must be greater than zero")
         if not 0 <= max_model_retries <= 10:

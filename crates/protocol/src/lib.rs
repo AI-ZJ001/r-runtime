@@ -109,6 +109,12 @@ pub enum RuntimeEvent {
         max_attempts: u32,
         reason: String,
     },
+    ProviderFailedOver {
+        turn: u32,
+        from_provider: String,
+        to_provider: String,
+        reason: String,
+    },
     TextDelta {
         text: String,
     },
