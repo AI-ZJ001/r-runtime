@@ -34,11 +34,12 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --locked --release -p r-runtime-sandbox sandbox_latency -- --ignored --nocapture
 ```
 
-The existing `Linux` workflow in `.github/workflows/linux.yml` runs that command
-on the self-hosted `r-runtime-sandbox` runner. After the branch is published,
-capture the environment and three timing lines from the `test` job's
-“Measure sandbox startup and full tool latency” step with the run ID and
-commit for a separate CI baseline. There is no latency threshold.
+The [Linux workflow](../.github/workflows/linux.yml) runs that command in
+the `test` job on the self-hosted `r-runtime-sandbox` runner. It saves the
+run ID, commit, environment and three timing lines in `sandbox-latency.txt`
+in the `sandbox-latency` artifact. Use that output for the separate CI
+baseline after publication. The numbers above are local measurements.
+There is no latency threshold.
 
 ## What the timer includes
 

@@ -1,6 +1,6 @@
 # r-runtime Python-first 架构
 
-- 版本：v1.0
+- 版本：v1.1
 - 日期：2026-12-21
 - 配套方案：[`python-first-plan.md`](python-first-plan.md)
 - 架构图：[`../pic/python-first-architecture.excalidraw`](../pic/python-first-architecture.excalidraw)
@@ -18,7 +18,7 @@ loop、流式解析、并发、取消、超时、上下文预算、校验和沙�
 ```mermaid
 flowchart TB
     subgraph PY["Python 用户层（宿主进程，不沙箱）"]
-        Agent["Agent / Runtime<br/>run · stream · resume"]
+        Agent["Runtime<br/>run · stream · resume"]
         Tool["@tool Python 函数<br/>同步 / async · 模块级"]
         McpCfg["McpServer 配置<br/>stdio / Streamable HTTP"]
         Adapter["ModelAdapter（可选）<br/>复用 Python SDK"]
@@ -32,7 +32,7 @@ flowchart TB
         Catalog["ToolCatalog + ToolSource<br/>每 turn 目录快照 · 统一调用接口<br/>策略（超时/并行/允许列表）"]
         Protocol["Protocol + 校验<br/>版本化事件 / JSON schema 校验<br/>bwrap + seccomp 策略生成"]
         Model["ModelProvider<br/>OpenAI-compatible / DeepSeek<br/>Fallback · Python bridge"]
-        Sandbox["SandboxBackend 抽象<br/>按需能力探测 · Linux bwrap<br/>能力不足 fail-closed"]
+        Sandbox["SandboxedPythonExecutor<br/>按需能力探测 · Linux bwrap<br/>能力不足 fail-closed"]
     end
 
     subgraph SRC["工具来源（信任边界按来源区分）"]
@@ -67,7 +67,7 @@ flowchart TB
 
 ### 1. Python 用户层（宿主进程）
 
-- `Agent` / `Runtime`：Python 侧公开入口，提供 `run`、`stream`、`resume`。
+- `Runtime`：Python 侧公开入口，提供 `run`、`stream`、`resume`。
 - `@tool` / `PythonTool`：用户用普通 Python 函数定义工具；模块级函数可被沙箱 worker
   重新 import。闭包/宿主框架函数走显式 `HostTool`（P3）。
 - `McpServer` 配置：挂载现成 MCP server（P2）。
@@ -79,7 +79,7 @@ flowchart TB
 ### 2. PyO3 绑定
 
 `r_runtime._native` 是薄壳：只在创建运行时、传递序列化配置/事件、桥接异步 awaitable 时
-跨语言；Rust loop 与网络 I/O 不持有 GIL。启用 `abi3-py311`，一份 wheel 覆盖 Python 3.11+。
+跨语言；Rust loop 与网络 I/O 不持有 GIL。启用 `abi3-py311`，一份 wheel 覆盖兼容 Linux 平台上的标准 GIL 版 CPython 3.11+。
 
 ### 3. Rust 内核
 
@@ -88,12 +88,12 @@ flowchart TB
 - `ToolScheduler`：对工具调用做 JSON schema 校验，按 `parallel_safe` 与并发上限调度，
   保证结果按请求顺序返回；超时、取消由 Rust 统一管理。
 - `ToolCatalog + ToolSource`：把“工具发现/目录”与“工具执行来源”分离。模型每个 turn 使用
-  一份目录快照；Python worker、MCP、宿主回调、原生工具都实现统一调用接口。
+  一份目录快照；Python worker、MCP、宿主回调实现统一调用接口，原生工具预留。
 - `Protocol + 校验`：版本化事件和配置类型；工具参数在 Rust 侧二次校验；为沙箱生成 bwrap
   与 seccomp 策略。
 - `ModelProvider`：原生流式 provider（OpenAI-compatible / DeepSeek / 有序 fallback），
   以及可选的 Python bridge。
-- `SandboxBackend`：按需探测宿主机能力；Linux 后端使用 bwrap + seccomp，能力不足时
+- `SandboxedPythonExecutor`：按需探测宿主机能力；Linux 后端使用 bwrap + seccomp，能力不足时
   fail-closed，绝不退化为宿主执行。
 
 ### 4. 工具来源与信任边界
@@ -107,11 +107,11 @@ flowchart TB
 
 ## 一次工具调用的路径
 
-1. Python 调用 `await agent.run(prompt)`，配置与工具描述序列化进入 PyO3。
+1. Python 调用 `await runtime.run(prompt)`，配置与工具描述序列化进入 PyO3。
 2. Rust `AgentRuntime` 调 `ModelProvider`，解析流式文本与工具调用。
 3. `ToolScheduler` 校验工具名与参数，按并发/串行策略调度。
 4. `ToolCatalog` 找到对应 `ToolSource`：
-   - Python 工具：`SandboxBackend` 启动 bwrap + `_worker.py`，经 stdin/stdout 交换有界 JSON。
+   - Python 工具：`SandboxedPythonExecutor` 启动 bwrap + `_worker.py`，经 stdin/stdout 交换有界 JSON。
    - MCP 工具：`McpClient` 调 `tools/call`。
    - 宿主工具：通过异步桥回调宿主 Python 函数（显式受信任）。
 5. 结果（包括结构化错误）回填给模型，进入下一轮，直到无工具调用并返回 `RunResult`。
@@ -122,7 +122,7 @@ flowchart TB
 - 沙箱能力探测按需触发：无沙箱工具的运行时构造不再要求 bwrap。
 - 公开 Python API 只做加法：保留 `Runtime`、`PythonTool`、`SandboxPolicy`，新增 `@tool`、
   `McpServer`、`HostTool`。
-- 协议与任务可追溯：实现任务以 `P1.x` 编号提交，对应需求 `R1–R8` 和方案文档台账。
+- 协议与任务可追溯：实现任务以 `P1.x` 等任务编号提交，对应需求 `R1–R8` 和方案文档台账。
 
 ## 相关文件
 

@@ -71,6 +71,13 @@ side effects may already have occurred.
 
 ## What the worker can access
 
+Supply provider credentials such as `DEEPSEEK_API_KEY` and `OPENAI_API_KEY`
+through the host environment. The native model client reads them there.
+They are excluded from runtime configuration and the sandbox worker's
+environment. This does not hide keys written to files in readable mounts,
+passed as arguments or included in tool results. Keep secrets out of the
+tool directory even when following the [quickstart](../examples/).
+
 - Bubblewrap gives each call a separate mount view and user, PID and IPC
   namespaces. It clears the environment, sets a minimal PATH and
   Python import path, disables user site packages and uses a private tmpfs

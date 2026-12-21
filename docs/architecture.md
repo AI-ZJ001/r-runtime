@@ -36,6 +36,54 @@ checks require bubblewrap and [kernel support](security.md).
    to 1 MiB. Prompts, accumulated answer text and retained tool results
    share a 16 MiB safety limit.
 
+## Registering Python tools
+
+The [offline quickstart](../examples/quickstart.py) uses a Python
+`ModelAdapter`. Its `stream(request)` async generator reads a `ModelRequest`
+and yields `ModelEvent` objects. A tool call carries a unique ID, the
+registered name and a JSON argument string. On the next turn the adapter
+reads the tool message's JSON content. End each turn with
+`ModelEvent.completed()`. The adapter runs on the host.
+
+`@tool` replaces a function with a `PythonTool`. To keep the function
+callable, use `spec = tool(fn)` or `PythonTool.from_function(fn)`.
+Inference reads the first docstring line and keyword-callable parameters
+annotated with `str`, `int`, `float`, `bool`, `list[T]` or `dict[str, T]`.
+Defaults and nullable types make keys optional. Use a Python default
+such as `limit: int | None = None` to handle omitted nullable arguments.
+The default import root is the function's module directory. For a package
+outside the worker installation, pass the absolute directory **above**
+the package in `import_roots`.
+
+To register by path without importing tool code in the host, put
+`def read_text(path): ...` in `app/tools/my_tools.py`, create a separate
+`workspace` directory and supply an explicit schema.
+
+```python
+from pathlib import Path
+from r_runtime import PythonTool, SandboxPolicy
+
+read_text = PythonTool(
+    name="read_text",
+    description="Read a UTF-8 text file from the workspace.",
+    import_path="my_tools:read_text",
+    import_roots=(str(Path("app/tools").resolve()),),
+    input_schema={
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+    sandbox=SandboxPolicy(read_roots=(str(Path("workspace").resolve()),)),
+)
+```
+
+Pass `tools=[read_text]` to `Runtime`. The first write root, or the first
+read root when there are no write roots, becomes the working directory.
+Here relative paths start in `workspace`. That directory is only one of
+the [worker's readable mounts](security.md#what-the-worker-can-access).
+Check file paths inside the tool if users may only access a subset.
+
 ## Tool sources
 
 | Registration | Execution boundary | Typical use |
@@ -52,6 +100,9 @@ Sandbox errors never cause a fallback to a host callback.
 ### Host callbacks
 
 Pass `HostTool` alongside `PythonTool` in `Runtime(tools=[...])`. The host
+registration accepts `name`, `description` and `input_schema` overrides.
+Give a lambda a name and supply an object schema for unannotated callbacks.
+Callbacks receive keyword arguments and return JSON-compatible values. The
 bridge keeps the callable in memory. Only name, description and input
 schema enter the model's tool definition. Resume with the appropriate
 callbacks registered again. A checkpoint contains no callable or closure state.
@@ -273,3 +324,37 @@ accepted `tools` entries. Existing imports, constructors, events and errors
 remain supported without a version bump, migration or deprecation. To opt in
 for a reviewed callback, wrap the original callable with `trusted=True`.
 Leave isolated functions registered with `@tool` or `PythonTool`.
+
+## Build and test on Linux
+
+From a checkout, install stable Rust with rustfmt and Clippy, Python 3.11+
+and [sandbox prerequisites](../README.md#install-on-linux). Tests use local
+models and MCP fixtures. No provider credentials are needed.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace
+cargo test --locked --workspace
+python3.11 -m venv .venv
+. .venv/bin/activate
+python -m pip install 'maturin>=1.9,<2'
+maturin develop --locked
+python -m unittest discover -s tests/python -v
+python -m unittest discover -s tests/integration -v
+maturin build --locked --release -i python3.11 --out dist
+```
+
+The [Linux workflow](../.github/workflows/linux.yml) builds one
+`cp311-abi3` manylinux_2_28 x86_64 wheel using CPython 3.11. Hosted jobs
+exercise local model adapters on 3.11 and 3.14. Use trusted, disposable
+Linux x64 runners with working namespaces, procfs and bubblewrap supporting
+`--bind-fd`, `--ro-bind-fd` and seccomp for both self-hosted jobs.
+
+- `r-runtime-sandbox` needs Rust, rustfmt, Clippy and Python 3.11+ on PATH
+  for workspace tests, Python unit tests and the [release benchmark](performance.md).
+- `r-runtime-wheel` needs uv and CPython 3.11 and 3.14 available to it,
+  with no checkout or Rust on PATH. The job installs the wheel offline in
+  fresh environments, verifies package locations, checks the quickstart
+  output and runs the integration suite. For extra layout coverage, set
+  `CONDA_PYTHON` and `PYENV_PYTHON` to absolute paths of independent
+  CPython 3.12 installations with venv and pip. Use a shared pyenv build.
