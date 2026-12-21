@@ -273,6 +273,8 @@ async fn execute_call<E: ToolExecutor>(
     let name = spec.name.clone();
     let deadline = Duration::from_millis(spec.sandbox.timeout_ms);
     tokio::select! {
+        // Draining a cancelled batch must not start queued calls.
+        biased;
         _ = cancellation.cancelled() => Err(ToolError::Cancelled(name)),
         result = timeout(deadline, executor.execute(spec, call, cancellation.clone())) => {
             result.map_err(|_| ToolError::Timeout(name))?
@@ -424,5 +426,32 @@ mod tests {
             ToolRegistry::new(vec![spec(), spec()]),
             Err(ToolError::InvalidRegistration(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_does_not_start_queued_calls() {
+        let registry = ToolRegistry::new(vec![spec()]).unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let scheduler = ToolScheduler::new(registry, recorder.clone(), 2).unwrap();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let calls = (0..2)
+            .map(|i| ToolCall {
+                id: i.to_string(),
+                name: "read_text".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            })
+            .collect();
+        let results = scheduler
+            .execute_batch_timed(calls, cancellation)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(
+            results
+                .iter()
+                .all(|(_, result, _)| matches!(result, Err(ToolError::Cancelled(_))))
+        );
+        assert!(recorder.events.lock().unwrap().is_empty());
     }
 }

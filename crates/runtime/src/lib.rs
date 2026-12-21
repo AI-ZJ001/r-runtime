@@ -5,7 +5,7 @@ use pyo3::{
     exceptions::{PyRuntimeError, PyStopAsyncIteration, PyValueError},
     prelude::*,
 };
-use r_runtime_core::AgentRuntime;
+use r_runtime_core::{AgentRuntime, RunCheckpoint};
 use r_runtime_model::{
     DeepSeekProvider, FallbackModelProvider, FallbackTarget, ModelProvider, OpenAIProvider,
 };
@@ -121,16 +121,44 @@ impl PyNativeRuntime {
         })
     }
 
-    fn run<'py>(&self, py: Python<'py>, prompt: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (prompt=None, *, resume_from=None))]
+    fn run<'py>(
+        &self,
+        py: Python<'py>,
+        prompt: Option<String>,
+        resume_from: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let (sender, mut receiver) = mpsc::channel::<RuntimeEvent>(32);
             let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
-            let result = runtime
-                .run(prompt, CancellationToken::new(), sender)
-                .await
-                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+            let cancellation = CancellationToken::new();
+            let result = match (prompt, resume_from) {
+                (Some(prompt), None) => runtime.run(prompt, cancellation, sender).await,
+                (None, Some(json)) => {
+                    let checkpoint: RunCheckpoint = serde_json::from_str(&json)
+                        .map_err(|_| PyValueError::new_err("invalid run checkpoint JSON"))?;
+                    runtime.resume(checkpoint, cancellation, sender).await
+                }
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "provide either a prompt or a checkpoint",
+                    ));
+                }
+            };
             let _ = drain.await;
+            let result = match result {
+                Ok(result) => result,
+                Err(err) => {
+                    let error = PyRuntimeError::new_err(err.to_string());
+                    if let Some(checkpoint) = err.checkpoint() {
+                        let json = serde_json::to_string(checkpoint)
+                            .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                        Python::attach(|py| error.value(py).setattr("checkpoint", json))?;
+                    }
+                    return Err(error);
+                }
+            };
             serde_json::to_string(&result).map_err(|err| PyRuntimeError::new_err(err.to_string()))
         })
     }

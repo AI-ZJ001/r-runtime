@@ -10,6 +10,7 @@ futures.workspace = true
 r-runtime-model = { path = "../model" }
 r-runtime-protocol = { path = "../protocol" }
 r-runtime-tools = { path = "../tools" }
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

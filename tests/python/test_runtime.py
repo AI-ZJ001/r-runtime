@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 from pathlib import Path
@@ -89,6 +90,13 @@ class RuntimeTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "DEEPSEEK_API_KEY"):
                 r_runtime.Runtime(provider=entries)
+
+    def test_stream_does_not_accept_resume_parameter(self):
+        with patch.object(r_runtime, "_native", create=True):
+            runtime = r_runtime.Runtime(model=object())
+        self.assertEqual(list(inspect.signature(runtime.stream).parameters), ["prompt"])
+        with self.assertRaises(TypeError):
+            runtime.stream(resume_from="{}")
 
     def test_includes_both_interpreter_and_virtual_environment_roots(self):
         with tempfile.TemporaryDirectory() as base, tempfile.TemporaryDirectory() as venv:

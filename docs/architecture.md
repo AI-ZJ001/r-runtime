@@ -78,6 +78,35 @@ subscriber in place. Text, prompts, tool arguments and results are not span
 fields. Event timings and token usage are available whether tracing is enabled
 or not.
 
+## Resuming a stopped run
+
+When `await runtime.run(prompt)` or `await runtime.resume(checkpoint)` hits a
+turn or tool limit, the built-in `RuntimeError` carries a JSON string in
+`checkpoint`. The caller decides whether to save it and when to resume.
+
+```python
+try:
+    result = await Runtime(tools=tools, max_turns=5).run(prompt)
+except RuntimeError as exc:
+    checkpoint = getattr(exc, "checkpoint", None)
+    if checkpoint is None:
+        raise
+    result = await Runtime(tools=tools, max_turns=10, max_tool_calls=128).resume(checkpoint)
+```
+
+A resume gets a new run ID and uses the saved prompts, retained messages,
+accumulated answer text and cumulative counters. Raise the exhausted limit
+and supply the same tools. A batch blocked by the tool limit runs before
+the next model request. Treat checkpoints as sensitive, trusted input since
+they contain tool results and may request tool execution. Resuming the same
+checkpoint twice can repeat side effects.
+
+In Rust, `RuntimeError::checkpoint()` also covers cancellation via the run's
+cancellation token. Partial model turns are discarded. A batch already
+started records terminal tool results, including cancellation errors, before
+stopping. Dropping a Python stream or cancelling an asyncio task gives no
+checkpoint. The runtime never writes checkpoints to storage.
+
 ## Model retry policy
 
 Transient model transport failures and HTTP 408, 425, 429, and 5xx responses

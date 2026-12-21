@@ -122,7 +122,13 @@ class Runtime:
         )
 
     async def run(self, prompt: str) -> RunResult:
+        """Run a prompt. Budget errors carry a JSON string in RuntimeError.checkpoint."""
         raw = await self._native.run(prompt)
+        return RunResult(**json.loads(raw))
+
+    async def resume(self, checkpoint: str) -> RunResult:
+        """Continue a trusted checkpoint using this runtime's cumulative limits."""
+        raw = await self._native.run(resume_from=checkpoint)
         return RunResult(**json.loads(raw))
 
     async def stream(self, prompt: str) -> AsyncIterator[RuntimeEvent]:
