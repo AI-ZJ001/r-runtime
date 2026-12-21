@@ -1,10 +1,33 @@
+import inspect
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from types import NoneType, UnionType
+from typing import Any, Self, Union, get_args, get_origin, get_type_hints
+
+from .errors import ToolRegistrationError
+
+
+def _parameter_schema(name: str, annotation: Any) -> dict[str, Any]:
+    for scalar, kind in ((str, "string"), (int, "integer"), (float, "number"), (bool, "boolean")):
+        if annotation is scalar:
+            return {"type": kind}
+
+    origin, args = get_origin(annotation), get_args(annotation)
+    if origin is list and len(args) == 1:
+        return {"type": "array", "items": _parameter_schema(name, args[0])}
+    if origin is dict and len(args) == 2 and args[0] is str:
+        return {"type": "object", "additionalProperties": _parameter_schema(name, args[1])}
+    if origin in (Union, UnionType) and len(args) == 2 and NoneType in args:
+        inner = args[0] if args[1] is NoneType else args[1]
+        return {"anyOf": [_parameter_schema(name, inner), {"type": "null"}]}
+    raise ToolRegistrationError(f"unsupported annotation for parameter {name!r}: {annotation!r}")
 
 
 @dataclass(frozen=True)
 class SandboxPolicy:
+    """Per-tool limits. Set network="allow" to share the host network, including loopback."""
+
     read_roots: tuple[str, ...] = ()
     write_roots: tuple[str, ...] = ()
     timeout_ms: int = 30_000
@@ -16,8 +39,8 @@ class SandboxPolicy:
     network: str = "deny"
 
     def __post_init__(self) -> None:
-        if self.network != "deny":
-            raise ValueError("the first release supports network='deny' only")
+        if self.network not in ("deny", "allow"):
+            raise ValueError("network must be 'deny' or 'allow'")
         if not 1 <= self.timeout_ms <= 600_000:
             raise ValueError("timeout_ms must be between 1 and 600000")
         if not 1 <= self.output_limit_bytes <= 16 * 1024 * 1024:
@@ -37,6 +60,13 @@ class SandboxPolicy:
 
 @dataclass(frozen=True)
 class PythonTool:
+    """Register a sandboxed Python callable.
+
+    Calls run serially within a batch by default. Set parallel_safe=True
+    for independent calls, such as reads of stable files. Keep it False
+    when calls share outputs or depend on earlier calls in the batch.
+    """
+
     name: str
     import_path: str
     description: str
@@ -44,6 +74,65 @@ class PythonTool:
     import_roots: tuple[str, ...]
     sandbox: SandboxPolicy = field(default_factory=SandboxPolicy)
     parallel_safe: bool = False
+
+    @classmethod
+    def from_function(
+        cls,
+        fn: Callable[..., Any],
+        *,
+        name: str | None = None,
+        import_roots: tuple[str, ...],
+        sandbox: SandboxPolicy = SandboxPolicy(),
+        parallel_safe: bool = False,
+    ) -> Self:
+        """Infer a tool from a trusted module-level function and its type hints.
+
+        The first docstring line supplies the summary. Parameter descriptions
+        are not parsed. Defaults and nullable annotations make keys optional.
+        """
+        if (
+            not inspect.isfunction(fn)
+            or not fn.__module__
+            or fn.__module__ == "__main__"
+            or not fn.__qualname__.isidentifier()
+            or fn.__closure__
+        ):
+            raise ToolRegistrationError(
+                "expected a module-level function in an importable module outside __main__"
+            )
+        try:
+            hints = get_type_hints(fn, include_extras=True)
+            parameters = inspect.signature(fn).parameters
+        except Exception as exc:
+            raise ToolRegistrationError(
+                f"cannot resolve annotations for {fn.__qualname__}: {exc}"
+            ) from exc
+
+        properties = {}
+        required = []
+        for key, param in parameters.items():
+            if param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+                raise ToolRegistrationError(f"unsupported parameter {key!r}: {param.kind.description}")
+            if key not in hints:
+                raise ToolRegistrationError(f"missing type annotation for parameter {key!r}")
+            properties[key] = _parameter_schema(key, hints[key])
+            if param.default is param.empty and NoneType not in get_args(hints[key]):
+                required.append(key)
+
+        return cls(
+            name=fn.__name__ if name is None else name,
+            import_path=f"{fn.__module__}:{fn.__qualname__}",
+            description=(inspect.getdoc(fn) or "").partition("\n")[0],
+            input_schema={
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": False,
+            },
+            import_roots=import_roots,
+            sandbox=sandbox,
+            parallel_safe=parallel_safe,
+        )
 
     def __post_init__(self) -> None:
         if not self.import_roots:

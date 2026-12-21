@@ -86,26 +86,24 @@ bubblewrap 环境下的集成测试验证隔离效果。
 
 ## 阶段 G：架构增强（第一版发布后的迭代方向）
 
-**0a. System prompt 支持（最高优先级，基础缺口）**：`crates/model` 里的 `Message::system()`
-构造函数当前完全未被使用——`AgentRuntime::run_inner` 的消息历史从 `vec![Message::user(prompt)]`
-开始，`RuntimeConfig` 也没有 `system_prompt` 字段。使用者目前没有任何方式给模型设置系统提示/
-人设/工具使用约束，只能把这些内容塞进每次调用的 user prompt 里。需要在 `RuntimeConfig` 增加
-可选 `system_prompt: Option<String>` 字段，并在 `run_inner` 构造初始 `messages` 时，若配置了
-该字段就插入对应的 `Message::system(...)`。
+## 阶段 G：架构增强（第一版发布后的迭代方向）
 
-**0b. 上下文管理（紧随 0a，之前完全空白）**：当前 `AgentRuntime::run_inner` 里的 `messages`
-从第一轮起只增不减，唯一的保护是一个硬编码的 **按字节数**（而非 token 数）统计的 16 MiB 上限，
-超过直接让整次 run 失败，不做任何裁剪或压缩；真实情况下模型 API 大概率会先因为超出其自身
-token 级别的上下文窗口而报错，这个字节数保护根本来不及生效，而这类"上下文超限"错误目前会被
-当作普通 `ModelError` 直接让整次 run 失败，没有任何恢复路径。需要：
-   - 用 token 计数（即使是粗略估算）替换字节数统计；
-   - 明确上下文超限时的处理策略（滑动窗口丢弃最老消息、把早期历史摘要压缩成一条消息、或优先
-     裁剪通常体积最大的工具调用结果）——三选一或组合，需要先定策略再实现；
-   - 模型 API 返回"上下文超限"错误时，自动按选定策略裁剪历史后重试一次，而不是直接让整次
-     run 失败。
-   - **已实现版本**（commit `7927eee`）：32,768 token 的粗略估算预算 + 滑动窗口丢弃最老消息 +
-     超限重试一次。已知局限：估算值不精确，固定的长 system prompt 叠加很长的最新一轮对话仍可能
-     超预算；裁剪重试路径只在 mock provider 测试中验证过，未接真实模型 API 验证过真实触发场景。
+**0a. System prompt 支持（最高优先级，基础缺口，已完成）**：`crates/model` 里的
+`Message::system()` 构造函数此前完全未被使用——`AgentRuntime::run_inner` 的消息历史从
+`vec![Message::user(prompt)]` 开始，`RuntimeConfig` 也没有 `system_prompt` 字段。使用者原本
+没有任何方式给模型设置系统提示/人设/工具使用约束，只能把这些内容塞进每次调用的 user prompt
+里。**已实现**：`RuntimeConfig` 增加了可选 `system_prompt: Option<String>` 字段，`run_inner`
+构造初始 `messages` 时若配置了该字段会插入对应的 `Message::system(...)`，Rust 和 Python 两侧
+都已打通。
+
+**0b. 上下文管理（紧随 0a，已完成）**：`AgentRuntime::run_inner` 里的 `messages` 此前从第一轮起
+只增不减，唯一的保护是一个硬编码的 **按字节数**（而非 token 数）统计的 16 MiB 上限，超过直接让
+整次 run 失败，不做任何裁剪或压缩；真实情况下模型 API 大概率会先因为超出其自身 token 级别的
+上下文窗口而报错，这个字节数保护根本来不及生效，而这类"上下文超限"错误原本会被当作普通
+`ModelError` 直接让整次 run 失败，没有任何恢复路径。**已实现版本**（commit `7927eee`）：
+32,768 token 的粗略估算预算 + 滑动窗口丢弃最老消息 + 超限重试一次。已知局限：估算值不精确，
+固定的长 system prompt 叠加很长的最新一轮对话仍可能超预算；裁剪重试路径只在 mock provider
+测试中验证过，未接真实模型 API 验证过真实触发场景。
 
 **0c. 上下文压缩升级为"摘要而非丢弃"（0b 的可选后续增强，暂不排期，先记录方案）**：参考
 Claude Code 的上下文压缩思路——触发裁剪时不是直接物理丢弃最老的消息，而是先用**一次额外的
@@ -115,39 +113,61 @@ Claude Code 的上下文压缩思路——触发裁剪时不是直接物理丢�
 被丢弃历史中的关键信息，但代价是每次触发裁剪都要多付一次模型调用的延迟和费用，且摘要质量依赖
 额外的提示词设计（槽位必须固定、不能让模型自由发挥，否则容易漏掉关键信息）。是否值得做取决于
 实际场景里"长任务 + 频繁触发裁剪"是否常见；如果大多数 run 很少触碰 0b 的裁剪阈值，这项增强的
-性价比有限，可以继续观察使用数据再决定是否排期。
+性价比有限，可以继续观察使用数据再决定是否排期。**尚未实现，仍是候选方案。**
 
-0. **开启 PyO3 `abi3` 稳定 ABI**（性价比最好）：当前每个 Python 小版本都要单独编译
+0. **开启 PyO3 `abi3` 稳定 ABI**（性价比最好，**尚未实现**）：当前每个 Python 小版本都要单独编译
    一份 wheel，阶段 B 这次只覆盖了 3.12 和 3.15，`requires-python >= 3.11` 并没有被实际构建矩阵
    覆盖。改用 `abi3-py311`（锁定最低支持版本的稳定 ABI）后一份 wheel 可覆盖 3.11 及以后所有版本，
    直接解决 wheel 覆盖不全的问题，维护成本大幅下降。目前代码都是 PyO3 高层封装，没有直接操作
    版本相关的 C API 细节，预期可以直接切换，需要在切换后跑一遍完整测试矩阵确认无回归。
-1. **工具调度并发化**：模型一轮回复里如果规划了多个相互独立的工具调用，`ToolScheduler` 应
-   能并发起多个沙箱子进程同时执行，而不是排队串行等待；对整体响应延迟的影响通常比单次冷启动
-   优化更大，优先级应高于下面几项。
-2. **细粒度沙箱权限**：当前 `SandboxPolicy`/`NetworkPolicy` 是全局配置，所有工具共享同一套
-   权限。应改为让每个 `PythonTool` 自行声明所需能力（是否需要网络、需要读哪些目录），调度时
-   按工具单独生成最小权限的沙箱策略，而不是整个运行时一刀切。
-3. **可观测性**：为 Agent Loop 的每一步（模型调用、工具调度、沙箱执行）打结构化 tracing/
-   metrics（耗时、token 用量、沙箱开销），方便定位"哪一步慢/贵"。Rust 核心持有全部状态，这一层
-   做起来应比纯 Python 框架更干净。
-4. **错误恢复与重试策略**：模型调用失败、工具调用超时等场景下明确重试/熔断策略，避免单次瞬时
-   故障直接中断整个 Agent Loop。
-5. **多 provider 动态路由**：在阶段 E 验证了 `ModelProvider` trait 不是 DeepSeek 专属之后，
-   进一步支持运行时按可用性/延迟自动故障转移到备用 provider，以及按任务特征（简单工具调用 vs
-   复杂推理）选择不同成本/能力的模型，而不是整个 Agent 从头到尾写死一个 provider。
-6. **工具定义自动生成 schema**：目前编写 Python 工具需要手写 `PythonToolSpec` 元数据。应支持
-   直接从带类型标注的 Python 函数签名 + docstring 自动推导出协议所需的 schema，减少重复样板，
-   让"写一个工具"的体验尽量接近写一个普通 Python 函数——这对"pip install 后直接给别人用"的目标
-   同样关键。
+1. **工具并发调度验证（已完成）**。`ToolScheduler::execute_batch` 此前已通过
+   `Semaphore` 和 `JoinSet` 并发执行同一批次中连续标记为 `parallel_safe` 的调用。
+   本阶段补充测试，验证调用实际重叠、并发上限、串行调用前后互不重叠，以及结果按请求顺序返回。
+   Linux 集成测试通过真实 bubblewrap 同时启动三个 Python worker，核对返回值、批次耗时和
+   子进程回收情况。保留 `parallel_safe=False` 默认值，因为未声明写目录也可能依赖其他调用
+   的输出。对读取稳定输入等相互独立的工具，作者可显式设置 `parallel_safe=True`。
+2. **细粒度沙箱权限（已完成按工具配置网络访问）**。每个 `PythonToolSpec` 原本就有独立的
+   `SandboxPolicy`，按工具配置读写目录和资源限制。本阶段补齐网络策略的执行逻辑。默认
+   `network="deny"` 保留独立网络命名空间和 seccomp 对 IPv4、IPv6 套接字的限制。
+   显式设置 `network="allow"` 的工具共享运行时的网络命名空间，可访问回环服务和其他可达
+   地址。真实 bubblewrap 集成测试验证了两种策略的连接结果。当前不提供主机或端口白名单。
+3. **可观测性（已完成）**：为 Agent Loop 的每一步（整个 run、每轮模型调用、每次工具调度、
+   沙箱 worker 实际执行）接入了 `tracing` span，`RuntimeEvent` 新增 `model_finished` 和带耗时的
+   `tool_finished` 事件（附带 provider 返回的 token 用量）。`R_RUNTIME_TRACE` 环境变量可一次性
+   初始化写 stderr 的订阅者，遵循 `RUST_LOG` 级别配置。span 字段里不包含 prompt、参数、结果内容。
+4. **错误恢复与重试策略（已完成）**：模型调用失败场景下，`RuntimeConfig` 新增
+   `max_model_retries`/`retry_backoff_ms`，对可重试错误（网络失败、HTTP 408/425/429/5xx）做
+   指数退避重试，不可重试错误（配置错误、协议错误、鉴权失败等）直接快速失败；每次重试发出
+   `ModelRetrying` 事件。工具调用超时（`SandboxPolicy.timeout_ms`）不会自动重试（副作用可能
+   不幂等），但会作为 `tool_timeout` 错误结果返回给模型，run 本身继续，而不是直接失败。
+5. **多 provider 动态路由（已完成有序故障转移）**：新增 `FallbackModelProvider`，接受一个有序
+   的 `(provider, model)` 列表；某个 provider 在**还未产生任何可见输出前**失败且错误可重试时，
+   自动切到列表中下一个 provider（并带上它自己配置的模型名），每次切换发出 `ProviderFailedOver`
+   事件；一旦某个 provider 已经开始输出，当轮不再切换；全部失败则把最后一个错误传播给上层的
+   G4 重试逻辑（下一次重试会重新从列表头开始）。Python 侧 `Runtime(provider=[...])` 即可使用。
+   范围内明确不含基于成本/延迟/任务复杂度的智能路由，只有有序 fallback。
+6. **工具定义自动生成 schema（已完成 `PythonTool.from_function`）**：新增
+   `PythonTool.from_function(fn, ...)`，从模块级函数的类型标注和 docstring 第一行自动推导出
+   `name`/`import_path`/`description`/`input_schema`，支持 `str`/`int`/`float`/`bool`/
+   `list[T]`/`dict[str, T]` 及 `Optional[T]`/`T | None`。保留原有手写 `PythonTool(...)`
+   构造方式完全不变，这只是一个可选的便捷路径。明确不解析 docstring 里每个参数的说明。已知
+   限制：声明 `T | None` 但没有 Python 默认值的参数，如果调用方省略该 key，会在 worker 内触发
+   `TypeError`（已在 README 中写明必须搭配默认值使用，不是静默崩溃）。
 7. **（已确认无需实现）工具参数 schema 校验下沉到 Rust**：复核发现这一条从最早的原型阶段
    （阶段 0-4）起就已经做了——`crates/tools` 的 `ToolRegistry::validate_call` 在
    `ToolScheduler::execute_batch` 真正派发到沙箱执行之前，就已经用 `jsonschema::validator_for`
    在 Rust 侧校验参数是否匹配 `input_schema`，一次格式错误的调用不会启动 bwrap。原设计文档对
    这一条的描述是错的（以为还没做），现予以更正，不再需要安排实现工作。
-8. **长任务 checkpoint / 恢复**：当前 `AgentRuntime::run` 是一次性跑到底的模型。若需要支持
-   长时间运行的任务（进程中途退出或用户主动中断后恢复），需要能把 Agent Loop 状态（消息历史、
-   已完成的工具调用结果）落盘，支持从断点恢复而不是重新跑一遍。
+8. **长任务 checkpoint / 恢复（已完成）**：`AgentRuntime` 新增可序列化的 `RunCheckpoint`
+   （消息历史、累计轮数、累计工具调用数、累计文本），以及 `resume(checkpoint, ...)` 方法。
+   当 run 因取消、达到轮数上限或工具调用上限而终止时，对应的 `RuntimeError` 会携带一份
+   checkpoint；`RunCheckpoint::validate()` 会校验恢复前的消息序列、累计计数器与字节上限是否
+   自洽，拒绝被篡改或损坏的 checkpoint。取消发生在工具批次执行中途时，已完成的工具结果会被
+   保留进 checkpoint，尚未开始的调用不会被取消后补跑。Python 侧 `Runtime.resume(checkpoint)`
+   接受上一次失败抛出的 `RuntimeError.checkpoint`（一段 JSON 字符串）。明确不含自动/周期性
+   存档、不含任何内置持久化后端——存不存、存哪由调用方自己决定。Checkpoint 应被当作敏感、
+   受信任的输入处理（包含工具结果、可能触发工具执行），重复恢复同一个 checkpoint 可能导致
+   副作用重复执行。
 
 **已决策，不纳入本阶段范围**：是否支持 macOS/Windows 的沙箱实现（如 macOS Seatbelt
 `sandbox-exec`、Windows Job Objects + AppContainer）。当前策略是**明确只支持 Linux**，非
@@ -162,4 +182,5 @@ D、E、F 对第一版可用性影响较小，可以作为后续迭代目标。G
 增强方向，内部建议顺序为 0a → 0b → 0 → 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8（system prompt 和上下文
 管理是框架可用性的基础缺口，排最前；`abi3` 切换改动小收益大，排第三；并发调度收益直接，排第四；
 细粒度权限和可观测性次之；多 provider 路由、工具 schema 自动生成、参数校验下沉、长任务恢复留到
-框架核心稳定、确有外部使用者反馈后再做）。
+框架核心稳定、确有外部使用者反馈后再做）。**截至本次合并，除 0（abi3）和 0c（摘要式压缩）外，
+阶段 G 的其余条目均已实现并测试通过**；0 是下一个最该做的、改动量小收益明确的待办项。

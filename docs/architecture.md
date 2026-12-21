@@ -1,0 +1,161 @@
+# How a run works
+
+Install a wheel matching your Linux host and CPython version, then configure
+[the model and tools](../README.md). The Python package contains the public
+facade, a private PyO3 extension and a Python worker module. Rust and Maturin
+are build dependencies. Bubblewrap and [kernel support](security.md) are
+runtime dependencies, even when constructing a runtime without tools.
+
+## From prompt to answer
+
+1. `Runtime` resolves tool directories and Python installation paths and sends
+   configuration to the extension. Rust builds a registry, selects a model,
+   and probes bubblewrap. Each call to `run` or `stream` creates a fresh
+   conversation. Set `Runtime(system_prompt="Be concise")` to prepend a
+   system message to each user prompt. By default only the user prompt is sent.
+   There is no persistent history.
+2. Tokio drives the loop. The default DeepSeek provider and the OpenAI
+   provider both call Chat Completions in Rust. They decode SSE chunks,
+   combine tool fragments by index, and emit text, tool calls and completion
+   through `ModelProvider`. A Python `ModelAdapter` instead supplies an async
+   iterator on the host event loop. Keep its event loop alive for the run.
+3. The scheduler validates each tool name and JSON arguments against the
+   registry. Calls are serial by default. Adjacent `parallel_safe` calls may
+   overlap up to `max_concurrency` (default 4). Results return in request
+   order. Only opt in when simultaneous calls are safe for shared resources.
+4. Each Python call starts a fresh sandbox. A versioned JSON request on
+   stdin identifies a module function and keyword arguments. The worker
+   imports it, awaits an awaitable result if needed and returns one JSON
+   frame on stdout. Python prints during invocation go to stderr.
+5. The loop sends JSON results, including tool errors, back to the model
+   using the tool call ID. A turn without tool calls completes the run.
+   Defaults allow 20 model turns and 64 tool calls. Each prompt is limited
+   to 1 MiB. Prompts, accumulated answer text and retained tool results
+   share a 16 MiB safety limit.
+
+## Context window
+
+`Runtime(max_context_tokens=32_768)` sets a soft input budget. Choose a
+value that leaves room for the response (`max_tokens`) in your model's
+window. The estimate uses one token per four characters plus message
+overhead and includes tool definitions, arguments and results. Actual
+token counts depend on the model and language.
+
+Before each request the loop drops the oldest complete assistant/tool
+exchanges until the estimate fits. It keeps the system and user prompts
+and the newest exchange even if those alone exceed the budget. Trimming
+does not remove text from the returned answer.
+
+If the provider reports a context limit before its first event, the loop
+retries once with only those retained prompts and the newest exchange.
+The retry uses the same turn and never re-executes previous tool calls.
+If that request fails or the stream has already produced events, the
+error reaches the caller.
+
+## Consuming results
+
+`await runtime.run(prompt)` drains events and returns a `RunResult` with
+`run_id`, accumulated `text`, `turns` and `tool_calls`. A failed native run
+raises Python's built-in `RuntimeError`. A tool failure may still yield a
+successful run if the model recovers.
+
+`async for event in runtime.stream(prompt)` consumes a bounded 32-event
+channel. Check `event.type` and `event.data`. The sequence begins with
+`run_started`, followed by `model_started`, `text_delta`, `tool_started` and
+`tool_finished` as applicable. Check for `run_completed` or `run_failed`.
+A stalled consumer can delay the run. Dropping the native iterator signals
+cancellation. Applications should handle errors explicitly before releasing it.
+
+`model_finished` carries the turn number, end-to-end `duration_ms`, and
+`usage` when the provider reports token counts. `tool_finished` carries
+end-to-end `duration_ms` for that call. Existing event fields are unchanged.
+
+To write Rust tracing spans to stderr, set `R_RUNTIME_TRACE=1` before creating
+the runtime. The default filter is `info`. Set `RUST_LOG` to override it, for
+example `RUST_LOG=debug` to include bubblewrap spawn and round-trip timings.
+The subscriber is initialized once and silently leaves an existing embedder
+subscriber in place. Text, prompts, tool arguments and results are not span
+fields. Event timings and token usage are available whether tracing is enabled
+or not.
+
+## Resuming a stopped run
+
+When `await runtime.run(prompt)` or `await runtime.resume(checkpoint)` hits a
+turn or tool limit, the built-in `RuntimeError` carries a JSON string in
+`checkpoint`. The caller decides whether to save it and when to resume.
+
+```python
+try:
+    result = await Runtime(tools=tools, max_turns=5).run(prompt)
+except RuntimeError as exc:
+    checkpoint = getattr(exc, "checkpoint", None)
+    if checkpoint is None:
+        raise
+    result = await Runtime(tools=tools, max_turns=10, max_tool_calls=128).resume(checkpoint)
+```
+
+A resume gets a new run ID and uses the saved prompts, retained messages,
+accumulated answer text and cumulative counters. Raise the exhausted limit
+and supply the same tools. A batch blocked by the tool limit runs before
+the next model request. Treat checkpoints as sensitive, trusted input since
+they contain tool results and may request tool execution. Resuming the same
+checkpoint twice can repeat side effects.
+
+In Rust, `RuntimeError::checkpoint()` also covers cancellation via the run's
+cancellation token. Partial model turns are discarded. A batch already
+started records terminal tool results, including cancellation errors, before
+stopping. Dropping a Python stream or cancelling an asyncio task gives no
+checkpoint. The runtime never writes checkpoints to storage.
+
+## Model retry policy
+
+Transient model transport failures and HTTP 408, 425, 429, and 5xx responses
+retry before streamed output begins. Configure the number of retries after the
+initial attempt with Runtime(max_model_retries=2) and the initial delay with
+Runtime(retry_backoff_ms=100). Delays grow exponentially and are cancellable.
+Authentication, configuration, protocol, and context-window errors fail fast.
+Failures after visible stream output are not replayed, which prevents duplicate
+text. Each retry emits model_retrying with its turn, attempt, maximum attempts,
+and a redacted reason.
+
+Tool timeouts are never retried automatically. They are returned to the model
+as a tool_timeout error result so it can adjust or choose another tool.
+
+## Ordered provider fallback
+
+Pass a nonempty list of native `(provider, model)` pairs in priority order.
+Set each provider's API key in the environment and omit the separate `model`
+argument. A single provider string and Python adapters still work as before.
+
+```python
+runtime = Runtime(provider=[("deepseek", "deepseek-flash"), ("openai", "gpt-4o-mini")])
+```
+
+`FallbackModelProvider` starts each turn at the first entry. A retryable error
+opening the request or polling its first item sends the same conversation,
+including retained tool results, to the next provider using its own model.
+Each switch emits `provider_failed_over` with `turn`, `from_provider`,
+`to_provider` and a redacted `reason`. After the first model event the choice
+is final for that turn. If the list is exhausted, the last error reaches the
+retry policy. Each retry starts the list again. Set `max_model_retries=0`
+for a single pass through the list.
+
+## Public Python API
+
+The frozen type set is `r_runtime.__all__`.
+
+| Area | Types |
+| --- | --- |
+| Running | `Runtime`, `RunResult`, `RuntimeEvent` |
+| Adapters | `ModelAdapter`, `ModelRequest`, `ModelEvent` |
+| Tools | `PythonTool`, `SandboxPolicy` |
+| Errors | `RRuntimeError`, `ModelError`, `SandboxError`, `ToolError`, `ToolRegistrationError` |
+
+The error classes are exported. Validation and native failures can also raise
+built-in `ValueError` and `RuntimeError`. Modules beginning with an underscore
+and the worker wire format are private.
+
+Any addition, rename or removal requires a compatibility review covering
+existing imports, constructor calls, event and exception handling, versioning,
+and migration or deprecation guidance. Record the decision in the change and
+update the export test and this table together.

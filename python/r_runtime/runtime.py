@@ -20,6 +20,11 @@ class Runtime:
         *,
         tools: Iterable[PythonTool] = (),
         model: str | object | None = None,
+        provider: str | list[tuple[str, str]] = "deepseek",
+        system_prompt: str | None = None,
+        max_context_tokens: int = 32_768,
+        max_model_retries: int = 2,
+        retry_backoff_ms: int = 100,
         max_turns: int = 20,
         max_tool_calls: int = 64,
         max_concurrency: int = 4,
@@ -28,9 +33,34 @@ class Runtime:
     ) -> None:
         from . import _native
 
+        if isinstance(provider, list):
+            if model is not None:
+                raise ValueError("specify model names only in the provider list")
+            if not provider or any(
+                not isinstance(entry, tuple) or len(entry) != 2
+                or not isinstance(entry[1], str) or not entry[1].strip()
+                for entry in provider
+            ):
+                raise ValueError("provider must be a nonempty list of (provider, model) pairs")
+            model = provider[0][1]
+            names = [name for name, _ in provider]
+        else:
+            names = [provider]
+            if provider == "openai" and (not isinstance(model, str) or not model.strip()):
+                raise ValueError("provider='openai' requires a model name")
         model_adapter = None if model is None or isinstance(model, str) else PythonModelBridge(model)
-        if model_adapter is None and not os.environ.get("DEEPSEEK_API_KEY"):
-            raise builtins.RuntimeError("DEEPSEEK_API_KEY must be set before creating Runtime")
+        for name in names:
+            if name not in ("deepseek", "openai"):
+                raise ValueError("provider must be deepseek or openai")
+            key = f"{name.upper()}_API_KEY"
+            if model_adapter is None and not os.environ.get(key):
+                raise builtins.RuntimeError(f"{key} must be set before creating Runtime")
+        if max_context_tokens <= 0:
+            raise ValueError("max_context_tokens must be greater than zero")
+        if not 0 <= max_model_retries <= 10:
+            raise ValueError("max_model_retries must be between 0 and 10")
+        if not 0 <= retry_backoff_ms <= 60_000:
+            raise ValueError("retry_backoff_ms must be between 0 and 60000")
         if not 1 <= max_turns <= 1000:
             raise ValueError("max_turns must be between 1 and 1000")
         if not 1 <= max_tool_calls <= 10_000:
@@ -39,6 +69,10 @@ class Runtime:
             raise ValueError("max_concurrency must be between 1 and 1024")
 
         config = {
+            "system_prompt": system_prompt,
+            "max_context_tokens": max_context_tokens,
+            "max_model_retries": max_model_retries,
+            "retry_backoff_ms": retry_backoff_ms,
             "model": (model if isinstance(model, str) else None)
             or os.environ.get("DEEPSEEK_MODEL", "deepseek-flash"),
             "max_turns": max_turns,
@@ -84,10 +118,17 @@ class Runtime:
             str(Path(sys.executable).resolve()),
             json.dumps(sorted(python_roots)),
             model_adapter,
+            provider,
         )
 
     async def run(self, prompt: str) -> RunResult:
+        """Run a prompt. Budget errors carry a JSON string in RuntimeError.checkpoint."""
         raw = await self._native.run(prompt)
+        return RunResult(**json.loads(raw))
+
+    async def resume(self, checkpoint: str) -> RunResult:
+        """Continue a trusted checkpoint using this runtime's cumulative limits."""
+        raw = await self._native.run(resume_from=checkpoint)
         return RunResult(**json.loads(raw))
 
     async def stream(self, prompt: str) -> AsyncIterator[RuntimeEvent]:

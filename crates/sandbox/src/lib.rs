@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use r_runtime_model::ToolCall;
+#[cfg(target_os = "linux")]
+use r_runtime_protocol::NetworkPolicy;
 use r_runtime_protocol::PythonToolSpec;
 use r_runtime_tools::{ToolError, ToolExecutor};
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,10 @@ pub enum SandboxError {
     InvalidResult,
     #[error("sandbox setup failed: {0}")]
     Setup(String),
+    #[error(
+        "sandbox worker failed to start or exited before replying ({0}); check bubblewrap, Python and its shared libraries"
+    )]
+    WorkerFailedToStart(std::process::ExitStatus),
     #[error("sandbox worker failed: {0}")]
     Worker(String),
     #[error("sandbox worker was cancelled")]
@@ -96,6 +102,7 @@ impl SandboxedPythonExecutor {
     }
 
     #[cfg(target_os = "linux")]
+    #[tracing::instrument(skip(self, tool, call, cancellation), fields(tool = %tool.name, tool_call_id = %call.id, network = ?tool.sandbox.network))]
     async fn execute_linux(
         &self,
         tool: PythonToolSpec,
@@ -138,7 +145,8 @@ impl SandboxedPythonExecutor {
             bind_fds.push(std::os::fd::AsRawFd::as_raw_fd(&file));
             bind_files.push(file);
         }
-        let filter = seccomp_program().ok_or(SandboxError::SeccompUnavailable)?;
+        let network = tool.sandbox.network;
+        let filter = seccomp_program(network).ok_or(SandboxError::SeccompUnavailable)?;
         let filter_file = seccomp_file(&filter)?;
         let filter_fd = std::os::fd::AsRawFd::as_raw_fd(&filter_file);
         let mut command = Command::new(&self.bwrap);
@@ -148,8 +156,11 @@ impl SandboxedPythonExecutor {
             .arg("--new-session")
             .arg("--unshare-user")
             .arg("--unshare-pid")
-            .arg("--unshare-ipc")
-            .arg("--unshare-net")
+            .arg("--unshare-ipc");
+        if network != NetworkPolicy::Allow {
+            command.arg("--unshare-net");
+        }
+        command
             .arg("--clearenv")
             .arg("--ro-bind")
             .arg("/usr")
@@ -222,26 +233,25 @@ impl SandboxedPythonExecutor {
             });
         }
 
+        let spawn_started = std::time::Instant::now();
         let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|_| SandboxError::Setup("could not start bubblewrap".into()))?;
+        tracing::debug!(
+            duration_ms = spawn_started.elapsed().as_millis() as u64,
+            "bwrap spawned"
+        );
         drop(filter_file);
         drop(bind_files);
         let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| SandboxError::Setup("worker stdin was unavailable".into()))?;
-        stdin
-            .write_all(&input)
-            .await
-            .map_err(|_| SandboxError::Setup("could not write worker request".into()))?;
-        stdin
-            .shutdown()
-            .await
-            .map_err(|_| SandboxError::Setup("could not close worker input".into()))?;
+        // An early exit can close the pipe before the request is written.
+        let write_result = stdin.write_all(&input).await;
         drop(stdin);
 
         let stdout = child
@@ -263,6 +273,10 @@ impl SandboxedPythonExecutor {
             }
             status = child.wait() => status.map_err(|_| SandboxError::Worker("failed waiting for worker".into()))?,
         };
+        tracing::debug!(
+            duration_ms = spawn_started.elapsed().as_millis() as u64,
+            "sandbox worker round trip finished"
+        );
         let (stdout_bytes, stdout_overflow) = stdout_task
             .await
             .map_err(|_| SandboxError::Worker("failed reading worker output".into()))?;
@@ -273,6 +287,9 @@ impl SandboxedPythonExecutor {
             return Err(SandboxError::OutputLimit);
         }
         if !status.success() {
+            if stdout_bytes.is_empty() {
+                return Err(SandboxError::WorkerFailedToStart(status));
+            }
             return Err(SandboxError::Worker(format!(
                 "worker exited with status {}",
                 status
@@ -280,22 +297,23 @@ impl SandboxedPythonExecutor {
                     .map_or_else(|| "signal".into(), |code| code.to_string())
             )));
         }
+        write_result.map_err(|_| SandboxError::Setup("could not write worker request".into()))?;
         let response: WorkerResponse =
             serde_json::from_slice(&stdout_bytes).map_err(|_| SandboxError::InvalidResult)?;
         if response.protocol_version != 1 || response.tool_call_id != call.id {
             return Err(SandboxError::InvalidResult);
         }
-        if !response.ok {
-            return Err(SandboxError::Worker(
-                response.error.unwrap_or_else(|| "tool failed".into()),
-            ));
+        match (response.ok, response.error) {
+            (true, None) => Ok(response.value),
+            (false, Some(error)) => Err(SandboxError::Worker(error)),
+            _ => Err(SandboxError::InvalidResult),
         }
-        response.value.ok_or(SandboxError::InvalidResult)
     }
 }
 
 #[async_trait]
 impl ToolExecutor for SandboxedPythonExecutor {
+    #[tracing::instrument(skip(self, tool, call, cancellation), fields(tool = %tool.name, tool_call_id = %call.id, network = ?tool.sandbox.network))]
     async fn execute(
         &self,
         tool: PythonToolSpec,
@@ -353,8 +371,7 @@ struct WorkerResponse {
     protocol_version: u32,
     tool_call_id: String,
     ok: bool,
-    #[serde(default)]
-    value: Option<Value>,
+    value: Value,
     #[serde(default)]
     error: Option<String>,
 }
@@ -622,7 +639,7 @@ fn probe_bwrap(path: &Path) -> Result<(), SandboxError> {
 }
 
 #[cfg(target_os = "linux")]
-fn seccomp_program() -> Option<seccompiler::BpfProgram> {
+fn seccomp_program(network: NetworkPolicy) -> Option<seccompiler::BpfProgram> {
     use seccompiler::{
         SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
     };
@@ -649,10 +666,13 @@ fn seccomp_program() -> Option<seccompiler::BpfProgram> {
         .into_iter()
         .map(|nr| (nr as i64, vec![]))
         .collect::<BTreeMap<_, _>>();
-    let socket_families = [libc::AF_INET, libc::AF_INET6, libc::AF_PACKET];
+    let socket_families: &[i32] = match network {
+        NetworkPolicy::Deny => &[libc::AF_INET, libc::AF_INET6, libc::AF_PACKET],
+        NetworkPolicy::Allow => &[libc::AF_PACKET],
+    };
     let socket_rules = socket_families
-        .into_iter()
-        .map(|family| {
+        .iter()
+        .map(|&family| {
             SeccompRule::new(vec![SeccompCondition::new(
                 0,
                 SeccompCmpArgLen::Dword,
@@ -710,14 +730,14 @@ async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (Vec
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use r_runtime_protocol::{NetworkPolicy, SandboxPolicy};
+    use r_runtime_protocol::SandboxPolicy;
     use std::process::Command as StdCommand;
 
     fn python_config() -> Option<SandboxConfig> {
         let output = StdCommand::new("python3")
             .args([
                 "-c",
-                "import json,sys,sysconfig; p=sysconfig.get_paths(); print(json.dumps({'exe':sys.executable,'roots':[p[k] for k in ('stdlib','platstdlib','purelib','platlib')]}))",
+                "import json,sys,sysconfig; p=sysconfig.get_paths(); print(json.dumps({'exe':sys.executable,'roots':[sys.base_prefix,sys.prefix]+[p[k] for k in ('stdlib','platstdlib','purelib','platlib')]}))",
             ])
             .output()
             .ok()?;
@@ -764,6 +784,348 @@ mod tests {
         }
     }
 
+    fn fake_bwrap(dir: &Path, script: &str) -> SandboxConfig {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("bwrap");
+        std::fs::write(&path, format!(
+            "#!/bin/sh\nif [ \"$1\" = --help ]; then echo --ro-bind-fd --bind-fd --seccomp; exit 0; fi\n{script}\n"
+        )).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = SandboxConfig::new("/usr/bin/true", vec!["/usr".into()]);
+        config.bwrap = Some(path);
+        config
+    }
+
+    fn call() -> ToolCall {
+        ToolCall {
+            id: "call".into(),
+            name: "read_text".into(),
+            arguments: r#"{"path":"file"}"#.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_stdout_on_failed_launch_preserves_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        for code in [1, 126, 127] {
+            let script = format!("case \"$*\" in *--seccomp*) exit {code};; esac");
+            let executor = SandboxedPythonExecutor::new(fake_bwrap(dir.path(), &script)).unwrap();
+            let tool = spec(dir.path(), dir.path());
+            let result = executor
+                .execute_linux(tool.clone(), call(), CancellationToken::new())
+                .await;
+            assert!(
+                matches!(result, Err(SandboxError::WorkerFailedToStart(status)) if status.code() == Some(code))
+            );
+            let err = executor
+                .execute(tool, call(), CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ToolError::Execution { message, .. } if message.contains("failed to start"))
+            );
+        }
+    }
+
+    #[test]
+    fn failed_namespace_probe_refuses_to_create_executor() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fake_bwrap(dir.path(), "echo 'user namespace denied' >&2; exit 1");
+        assert!(matches!(
+            SandboxedPythonExecutor::new(config),
+            Err(SandboxError::SandboxUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_exit_and_protocol_errors_are_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |frame: &'static str, code: i32| {
+            let dir = &dir;
+            async move {
+                let script = format!(
+                    "case \"$*\" in *--seccomp*) cat >/dev/null; printf '%s' '{frame}'; exit {code};; esac"
+                );
+                let executor =
+                    SandboxedPythonExecutor::new(fake_bwrap(dir.path(), &script)).unwrap();
+                executor
+                    .execute_linux(
+                        spec(dir.path(), dir.path()),
+                        call(),
+                        CancellationToken::new(),
+                    )
+                    .await
+            }
+        };
+        for frame in [
+            "not json",
+            r#"{"protocol_version":2,"tool_call_id":"call","ok":true,"value":1}"#,
+            r#"{"protocol_version":1,"tool_call_id":"other","ok":true,"value":1}"#,
+            r#"{"protocol_version":1,"tool_call_id":"call","ok":true}"#,
+            r#"{"protocol_version":1,"ok":true,"value":1}"#,
+            r#"{"protocol_version":1,"tool_call_id":"call","ok":false,"value":null}"#,
+        ] {
+            assert!(matches!(
+                run(frame, 0).await,
+                Err(SandboxError::InvalidResult)
+            ));
+        }
+        let success = r#"{"protocol_version":1,"tool_call_id":"call","ok":true,"value":null}"#;
+        assert_eq!(run(success, 0).await.unwrap(), Value::Null);
+        assert!(
+            matches!(run(success, 42).await, Err(SandboxError::Worker(message)) if message.contains("42"))
+        );
+        let raised = r#"{"protocol_version":1,"tool_call_id":"call","ok":false,"value":null,"error":"tool raised ValueError"}"#;
+        assert!(
+            matches!(run(raised, 0).await, Err(SandboxError::Worker(message)) if message == "tool raised ValueError")
+        );
+    }
+
+    #[test]
+    fn replacing_a_validated_workdir_before_pinning_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let roots = canonical_roots(std::slice::from_ref(&work), "write").unwrap();
+        std::fs::rename(&work, dir.path().join("old")).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        assert!(matches!(
+            pin_directory(&roots[0]),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_keeps_original_output_mount_during_rename() {
+        use std::fs;
+        use tokio::time::{Duration, sleep, timeout};
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("package");
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        let original = temp.path().join("original");
+        for dir in [&package, &input, &output] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(input.join("file"), "original").unwrap();
+        fs::write(temp.path().join("secret"), "private").unwrap();
+        std::os::unix::fs::symlink(temp.path().join("secret"), input.join("link")).unwrap();
+        fs::write(
+            package.join("runtime_fixture.py"),
+            r#"
+from pathlib import Path
+import os, resource, time
+
+def read_text(path):
+    source = Path(path)
+    assert source.read_text() == "original"
+    try:
+        source.write_text("changed")
+        return "wrote input"
+    except OSError:
+        pass
+    try:
+        source.with_name("link").read_text()
+        return "read outside"
+    except OSError:
+        pass
+    Path("ready").touch()
+    while not Path("continue").exists():
+        time.sleep(0.01)
+    Path("result").write_text("done")
+    return "ok"
+
+def crash(path):
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    Path("crashing").touch()
+    os.abort()
+"#,
+        )
+        .unwrap();
+        let executor = SandboxedPythonExecutor::new(python_config().unwrap()).unwrap();
+        let mut tool = spec(&package, &input);
+        tool.sandbox
+            .write_roots
+            .push(output.to_string_lossy().into_owned());
+        let mut request = call();
+        request.arguments = serde_json::json!({"path":input.join("file")}).to_string();
+        let run = executor.execute_linux(tool.clone(), request, CancellationToken::new());
+        let replace = async {
+            while !output.join("ready").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            fs::rename(&output, &original).unwrap();
+            fs::create_dir(&output).unwrap();
+            fs::write(original.join("continue"), "").unwrap();
+            Ok::<_, SandboxError>(())
+        };
+        let (result, ()) = timeout(Duration::from_secs(10), async {
+            tokio::try_join!(run, replace)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, "ok");
+        assert_eq!(fs::read_to_string(original.join("result")).unwrap(), "done");
+        assert!(!output.join("result").exists());
+        assert_eq!(fs::read_to_string(input.join("file")).unwrap(), "original");
+
+        tool.import_path = "runtime_fixture:crash".into();
+        let crash = executor
+            .execute_linux(tool, call(), CancellationToken::new())
+            .await;
+        assert!(output.join("crashing").exists());
+        assert!(
+            matches!(crash, Err(SandboxError::WorkerFailedToStart(status)) if !status.success())
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_workers_overlap_and_are_reaped() {
+        use r_runtime_tools::{ToolRegistry, ToolScheduler};
+        use std::{
+            fs,
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+        use tokio::time::{sleep, timeout};
+
+        let package = tempfile::tempdir().unwrap();
+        let input = tempfile::tempdir().unwrap();
+        let ready = tempfile::tempdir().unwrap();
+        fs::write(
+            package.path().join("runtime_fixture.py"),
+            r#"
+from pathlib import Path
+import time
+
+def read_text(path):
+    source = Path(path)
+    Path(source.name).touch()
+    while not Path("go").exists():
+        time.sleep(0.01)
+    time.sleep(float(Path("go").read_text()))
+    return source.read_text()
+"#,
+        )
+        .unwrap();
+        let mut tool = spec(package.path(), input.path());
+        tool.parallel_safe = true;
+        tool.sandbox
+            .write_roots
+            .push(ready.path().to_string_lossy().into_owned());
+        let registry = ToolRegistry::new(vec![tool]).unwrap();
+        let executor = SandboxedPythonExecutor::new(python_config().unwrap()).unwrap();
+        let scheduler = ToolScheduler::new(registry, Arc::new(executor), 3).unwrap();
+        let calls = (0..3)
+            .map(|i| {
+                let id = i.to_string();
+                let path = input.path().join(&id);
+                fs::write(&path, &id).unwrap();
+                ToolCall {
+                    id,
+                    arguments: serde_json::json!({"path": path}).to_string(),
+                    ..call()
+                }
+            })
+            .collect();
+
+        let start = Instant::now();
+        let observe = async {
+            while !(0..3).all(|i| ready.path().join(i.to_string()).exists()) {
+                sleep(Duration::from_millis(10)).await;
+            }
+            // This current-thread runtime owns only our bwrap children. Track host PIDs
+            // through their namespace helpers down to the Python workers.
+            let children = fs::read_to_string("/proc/thread-self/children").unwrap();
+            let mut pids: Vec<_> = children.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(pids.len(), 3);
+            let mut index = 0;
+            while index < pids.len() {
+                let pid = &pids[index];
+                let children =
+                    fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+                pids.extend(children.split_whitespace().map(str::to_owned));
+                index += 1;
+            }
+            assert!(pids.len() >= 6);
+            // Allow slower CI hosts as much time for startup as one simulated call.
+            let delay = start.elapsed().max(Duration::from_millis(300));
+            fs::write(ready.path().join("delay"), delay.as_secs_f64().to_string()).unwrap();
+            fs::rename(ready.path().join("delay"), ready.path().join("go")).unwrap();
+            (pids, delay)
+        };
+        let (results, (pids, delay)) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                scheduler.execute_batch_timed(calls, CancellationToken::new()),
+                observe
+            )
+        })
+        .await
+        .expect("all three sandbox workers must start together");
+        let elapsed = start.elapsed();
+        let results = results.unwrap();
+        assert_eq!(results.len(), 3);
+        for (i, (call, result, elapsed_ms)) in results.into_iter().enumerate() {
+            assert_eq!(call.id, i.to_string());
+            assert_eq!(result.unwrap(), call.id);
+            assert!(elapsed_ms > 0);
+        }
+        for pid in pids {
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).try_exists().unwrap(),
+                "unreaped PID {pid}"
+            );
+        }
+        assert!(
+            elapsed < 3 * delay,
+            "batch took {elapsed:?} for three {delay:?} calls"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "release-mode latency measurement on a namespace-enabled runner"]
+    async fn sandbox_latency() {
+        use r_runtime_tools::{ToolRegistry, ToolScheduler};
+        use std::{fs, sync::Arc, time::Instant};
+
+        let package = tempfile::tempdir().unwrap();
+        let input = tempfile::tempdir().unwrap();
+        fs::write(input.path().join("file"), "hello").unwrap();
+        fs::write(
+            package.path().join("runtime_fixture.py"),
+            "from pathlib import Path\ndef read_text(path): return Path(path).read_text()\n",
+        )
+        .unwrap();
+        // Keep the launch plan and scheduler identical, but skip worker and tool imports.
+        fs::write(package.path().join("startup.py"),
+            "import sys\nsys.stdin.buffer.read()\nprint('{\"protocol_version\":1,\"tool_call_id\":\"call\",\"ok\":true,\"value\":\"hello\"}')\n").unwrap();
+        for module in ["startup", "r_runtime._worker"] {
+            let mut config = python_config().unwrap();
+            config.worker_module = module.into();
+            let executor = SandboxedPythonExecutor::new(config).unwrap();
+            let registry = ToolRegistry::new(vec![spec(package.path(), input.path())]).unwrap();
+            let scheduler = ToolScheduler::new(registry, Arc::new(executor), 1).unwrap();
+            let mut samples = Vec::new();
+            for i in 0..105 {
+                let batch = vec![call()];
+                let token = CancellationToken::new();
+                let start = Instant::now();
+                let mut results = scheduler.execute_batch(batch, token).await.unwrap();
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(results.pop().unwrap().1.unwrap(), "hello");
+                if i >= 5 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "{module} n=100 p50={:.2} ms p95={:.2} ms",
+                samples[49], samples[94]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn worker_reads_only_an_explicitly_bound_directory() {
         let temp = tempfile::tempdir().unwrap();
@@ -775,7 +1137,7 @@ mod tests {
         std::fs::create_dir_all(&secret).unwrap();
         std::fs::write(
             package.join("runtime_fixture.py"),
-            "from pathlib import Path\nimport socket, subprocess, sys\ndef read_text(path): return Path(path).read_text()\ndef try_network():\n try:\n  with socket.create_connection(('1.1.1.1', 80), timeout=0.5): return False\n except OSError: return True\ndef child_can_read(path):\n p = subprocess.run([sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).read_text()', path], capture_output=True)\n return p.returncode == 0\n",
+            "from pathlib import Path\nimport subprocess, sys\ndef read_text(path): return Path(path).read_text()\ndef child_can_read(path):\n p = subprocess.run([sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).read_text()', path], capture_output=True)\n return p.returncode == 0\n",
         )
         .unwrap();
         let allowed_file = allowed.join("readme.txt");
@@ -839,25 +1201,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(child_result, Value::Bool(false));
+    }
 
-        let network_tool = PythonToolSpec {
-            name: "try_network".into(),
-            import_path: "runtime_fixture:try_network".into(),
-            input_schema: serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
-            ..spec(&package, &allowed)
-        };
-        let network_result = executor
-            .execute(
-                network_tool,
-                ToolCall {
-                    id: "call_network".into(),
-                    name: "try_network".into(),
-                    arguments: "{}".into(),
+    #[tokio::test]
+    async fn only_network_enabled_tool_can_connect_to_host_loopback() {
+        use std::{fs, net::TcpListener};
+        let package = tempfile::tempdir().unwrap();
+        fs::write(
+            package.path().join("runtime_fixture.py"),
+            r#"
+import os, socket
+
+def connect(port):
+    namespace = os.readlink("/proc/self/ns/net")
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+            return [namespace, client.getsockname()[1]]
+    except PermissionError:
+        return [namespace, "denied"]
+"#,
+        )
+        .unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host_net = fs::read_link("/proc/self/ns/net").unwrap();
+        let executor = SandboxedPythonExecutor::new(python_config().unwrap()).unwrap();
+        for network in [NetworkPolicy::Allow, NetworkPolicy::Deny] {
+            let name = format!("connect_{network:?}");
+            let tool = PythonToolSpec {
+                name: name.clone(),
+                import_path: "runtime_fixture:connect".into(),
+                import_roots: vec![package.path().to_string_lossy().into_owned()],
+                description: "Connect to a loopback listener".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"port": {"type": "integer"}},
+                    "required": ["port"]
+                }),
+                sandbox: SandboxPolicy {
+                    network,
+                    ..Default::default()
                 },
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(network_result, Value::Bool(true));
+                parallel_safe: false,
+            };
+            let request = ToolCall {
+                id: name.clone(),
+                name,
+                arguments: serde_json::json!({"port": port}).to_string(),
+            };
+            let result = executor
+                .execute(tool, request, CancellationToken::new())
+                .await
+                .unwrap();
+            let namespace = Path::new(result[0].as_str().unwrap());
+            match network {
+                NetworkPolicy::Allow => {
+                    assert_eq!(namespace, host_net);
+                    let (_, peer) = listener.accept().unwrap();
+                    assert_eq!(result[1], peer.port());
+                }
+                NetworkPolicy::Deny => {
+                    assert_ne!(namespace, host_net);
+                    assert_eq!(result[1], "denied");
+                    assert_eq!(
+                        listener.accept().unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                }
+            }
+        }
     }
 }

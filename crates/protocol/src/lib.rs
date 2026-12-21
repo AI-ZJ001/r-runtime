@@ -60,6 +60,8 @@ impl Default for SandboxPolicy {
 pub enum NetworkPolicy {
     #[default]
     Deny,
+    /// Share the runtime's network namespace, including loopback services.
+    Allow,
 }
 
 fn default_timeout_ms() -> u64 {
@@ -89,13 +91,55 @@ fn default_open_file_limit() -> u64 {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeEvent {
-    RunStarted { run_id: String },
-    ModelStarted { turn: u32 },
-    TextDelta { text: String },
-    ToolStarted { tool_call_id: String, name: String },
-    ToolFinished { tool_call_id: String, name: String },
-    RunCompleted { text: String },
-    RunFailed { message: String },
+    RunStarted {
+        run_id: String,
+    },
+    ModelStarted {
+        turn: u32,
+    },
+    ModelFinished {
+        turn: u32,
+        duration_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<ModelTokenUsage>,
+    },
+    ModelRetrying {
+        turn: u32,
+        attempt: u32,
+        max_attempts: u32,
+        reason: String,
+    },
+    ProviderFailedOver {
+        turn: u32,
+        from_provider: String,
+        to_provider: String,
+        reason: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    ToolStarted {
+        tool_call_id: String,
+        name: String,
+    },
+    ToolFinished {
+        tool_call_id: String,
+        name: String,
+        duration_ms: u64,
+    },
+    RunCompleted {
+        text: String,
+    },
+    RunFailed {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ModelTokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -108,6 +152,15 @@ pub struct RunResult {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RuntimeConfig {
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// Approximate input budget for the sliding conversation window.
+    #[serde(default = "default_max_context_tokens")]
+    pub max_context_tokens: usize,
+    #[serde(default = "default_max_model_retries")]
+    pub max_model_retries: u32,
+    #[serde(default = "default_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
     #[serde(default = "default_model")]
     pub model: String,
     #[serde(default = "default_max_turns")]
@@ -125,6 +178,10 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            system_prompt: None,
+            max_context_tokens: default_max_context_tokens(),
+            max_model_retries: default_max_model_retries(),
+            retry_backoff_ms: default_retry_backoff_ms(),
             model: default_model(),
             max_turns: default_max_turns(),
             max_tool_calls: default_max_tool_calls(),
@@ -137,6 +194,18 @@ impl Default for RuntimeConfig {
 
 fn default_model() -> String {
     "deepseek-flash".to_owned()
+}
+
+fn default_max_context_tokens() -> usize {
+    32_768
+}
+
+fn default_max_model_retries() -> u32 {
+    2
+}
+
+fn default_retry_backoff_ms() -> u64 {
+    100
 }
 
 fn default_max_turns() -> u32 {

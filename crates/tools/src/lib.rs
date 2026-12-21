@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use jsonschema::validator_for;
@@ -169,32 +173,50 @@ impl<E: ToolExecutor> ToolScheduler<E> {
         &self.registry
     }
 
+    #[tracing::instrument(skip(self, calls, cancellation), fields(call_count = calls.len(), max_concurrency = self.max_concurrency))]
     pub async fn execute_batch(
         &self,
         calls: Vec<ToolCall>,
         cancellation: CancellationToken,
     ) -> Result<Vec<(ToolCall, Result<Value, ToolError>)>, ToolError> {
+        Ok(self
+            .execute_batch_timed(calls, cancellation)
+            .await?
+            .into_iter()
+            .map(|(call, result, _)| (call, result))
+            .collect())
+    }
+
+    #[tracing::instrument(skip(self, calls, cancellation), fields(call_count = calls.len(), max_concurrency = self.max_concurrency))]
+    pub async fn execute_batch_timed(
+        &self,
+        calls: Vec<ToolCall>,
+        cancellation: CancellationToken,
+    ) -> Result<Vec<(ToolCall, Result<Value, ToolError>, u64)>, ToolError> {
         let mut results = Vec::with_capacity(calls.len());
-        let mut pending = JoinSet::new();
-        let mut parallel_results = Vec::new();
+        let mut pending = JoinSet::<(usize, ToolCall, Result<Value, ToolError>, u64)>::new();
+        let mut parallel_results = Vec::<(usize, ToolCall, Result<Value, ToolError>, u64)>::new();
 
         for (index, call) in calls.into_iter().enumerate() {
             let spec = match self.registry.validate_call(&call) {
                 Ok((spec, _)) => spec,
                 Err(error) => {
-                    results.push((index, call, Err(error)));
+                    results.push((index, call, Err(error), 0));
                     continue;
                 }
             };
             if !spec.parallel_safe {
                 drain_parallel(&mut pending, &mut parallel_results).await?;
+                let start = Instant::now();
                 let result = self
                     .execute_one(spec, call.clone(), cancellation.child_token())
                     .await;
-                results.push((index, call, result));
+                let (result, _) = result;
+                results.push((index, call, result, start.elapsed().as_millis() as u64));
                 continue;
             }
 
+            let call_started = Instant::now();
             while pending.len() >= self.max_concurrency {
                 if let Some(joined) = pending.join_next().await {
                     parallel_results.push(joined.map_err(|e| ToolError::Join(e.to_string()))?);
@@ -210,34 +232,38 @@ impl<E: ToolExecutor> ToolScheduler<E> {
             pending.spawn(async move {
                 let _permit = permit;
                 let result = execute_call(executor.as_ref(), spec, call.clone(), token).await;
-                (index, call, result)
+                let elapsed_ms = call_started.elapsed().as_millis() as u64;
+                (index, call, result, elapsed_ms)
             });
         }
         drain_parallel(&mut pending, &mut parallel_results).await?;
         results.extend(parallel_results);
-        results.sort_by_key(|(index, _, _)| *index);
+        results.sort_by_key(|(index, _, _, _)| *index);
         Ok(results
             .into_iter()
-            .map(|(_, call, result)| (call, result))
+            .map(|(_, call, result, elapsed_ms)| (call, result, elapsed_ms))
             .collect())
     }
 
+    #[tracing::instrument(skip(self, spec, call, cancellation), fields(tool = %spec.name, tool_call_id = %call.id))]
     async fn execute_one(
         &self,
         spec: PythonToolSpec,
         call: ToolCall,
         cancellation: CancellationToken,
-    ) -> Result<Value, ToolError> {
-        let permit = Arc::clone(&self.permits)
-            .acquire_owned()
-            .await
-            .map_err(|e| ToolError::Join(e.to_string()))?;
+    ) -> (Result<Value, ToolError>, u64) {
+        let permit = match Arc::clone(&self.permits).acquire_owned().await {
+            Ok(permit) => permit,
+            Err(error) => return (Err(ToolError::Join(error.to_string())), 0),
+        };
+        let start = Instant::now();
         let result = execute_call(self.executor.as_ref(), spec, call, cancellation).await;
         drop(permit);
-        result
+        (result, start.elapsed().as_millis() as u64)
     }
 }
 
+#[tracing::instrument(skip(executor, spec, call, cancellation), fields(tool = %spec.name, tool_call_id = %call.id))]
 async fn execute_call<E: ToolExecutor>(
     executor: &E,
     spec: PythonToolSpec,
@@ -247,6 +273,8 @@ async fn execute_call<E: ToolExecutor>(
     let name = spec.name.clone();
     let deadline = Duration::from_millis(spec.sandbox.timeout_ms);
     tokio::select! {
+        // Draining a cancelled batch must not start queued calls.
+        biased;
         _ = cancellation.cancelled() => Err(ToolError::Cancelled(name)),
         result = timeout(deadline, executor.execute(spec, call, cancellation.clone())) => {
             result.map_err(|_| ToolError::Timeout(name))?
@@ -255,8 +283,8 @@ async fn execute_call<E: ToolExecutor>(
 }
 
 async fn drain_parallel(
-    pending: &mut JoinSet<(usize, ToolCall, Result<Value, ToolError>)>,
-    completed: &mut Vec<(usize, ToolCall, Result<Value, ToolError>)>,
+    pending: &mut JoinSet<(usize, ToolCall, Result<Value, ToolError>, u64)>,
+    completed: &mut Vec<(usize, ToolCall, Result<Value, ToolError>, u64)>,
 ) -> Result<(), ToolError> {
     while let Some(result) = pending.join_next().await {
         completed.push(result.map_err(|e| ToolError::Join(e.to_string()))?);
@@ -267,6 +295,7 @@ async fn drain_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     fn spec() -> PythonToolSpec {
         PythonToolSpec {
@@ -283,6 +312,86 @@ mod tests {
             sandbox: Default::default(),
             parallel_safe: false,
         }
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        events: Mutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for Recorder {
+        async fn execute(
+            &self,
+            _tool: PythonToolSpec,
+            call: ToolCall,
+            _cancellation: CancellationToken,
+        ) -> Result<Value, ToolError> {
+            self.events.lock().unwrap().push((call.id.clone(), true));
+            // Let the second call finish first to exercise result ordering.
+            let delay = if call.id == "0" { 40 } else { 10 };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            self.events.lock().unwrap().push((call.id.clone(), false));
+            Ok(Value::String(call.id))
+        }
+    }
+
+    async fn record_batch(names: &[&str]) -> Vec<(String, bool)> {
+        let registry = ToolRegistry::new(vec![
+            PythonToolSpec {
+                parallel_safe: true,
+                ..spec()
+            },
+            PythonToolSpec {
+                name: "serial".into(),
+                ..spec()
+            },
+        ])
+        .unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let scheduler = ToolScheduler::new(registry, recorder.clone(), 2).unwrap();
+        let calls = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ToolCall {
+                id: i.to_string(),
+                name: (*name).into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            })
+            .collect();
+        let results = scheduler
+            .execute_batch_timed(calls, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(results.len(), names.len());
+        for (i, (call, result, elapsed_ms)) in results.into_iter().enumerate() {
+            assert_eq!(call.id, i.to_string());
+            assert_eq!(result.unwrap(), call.id);
+            assert!(elapsed_ms >= 10);
+        }
+        recorder.events.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn parallel_calls_overlap_up_to_the_concurrency_limit() {
+        let events = record_batch(&["read_text"; 6]).await;
+        let mut active = 0;
+        let mut peak = 0;
+        for (_, started) in events {
+            active += if started { 1 } else { -1 };
+            peak = peak.max(active);
+        }
+        assert_eq!(peak, 2);
+        assert_eq!(active, 0);
+    }
+
+    #[tokio::test]
+    async fn serial_call_separates_parallel_groups() {
+        let events =
+            record_batch(&["read_text", "read_text", "serial", "read_text", "read_text"]).await;
+        assert!(events[..4].iter().all(|(id, _)| id == "0" || id == "1"));
+        assert_eq!(events[4..6], [("2".into(), true), ("2".into(), false)]);
+        assert!(events[6..].iter().all(|(id, _)| id == "3" || id == "4"));
     }
 
     #[test]
@@ -317,5 +426,32 @@ mod tests {
             ToolRegistry::new(vec![spec(), spec()]),
             Err(ToolError::InvalidRegistration(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_does_not_start_queued_calls() {
+        let registry = ToolRegistry::new(vec![spec()]).unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let scheduler = ToolScheduler::new(registry, recorder.clone(), 2).unwrap();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let calls = (0..2)
+            .map(|i| ToolCall {
+                id: i.to_string(),
+                name: "read_text".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            })
+            .collect();
+        let results = scheduler
+            .execute_batch_timed(calls, cancellation)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(
+            results
+                .iter()
+                .all(|(_, result, _)| matches!(result, Err(ToolError::Cancelled(_))))
+        );
+        assert!(recorder.events.lock().unwrap().is_empty());
     }
 }

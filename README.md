@@ -2,6 +2,10 @@
 
 Rust-owned Agent Runtime with a Python API. The first prototype runs its Agent Loop and model provider in Rust, and executes Python tools in a Linux OS sandbox.
 
+See [architecture and public API](docs/architecture.md), [sandbox guarantees](docs/security.md)
+and [latency measurement](docs/performance.md). Install a compatible wheel with
+`python -m pip install ./path/to/package.whl`. Linux bubblewrap is installed separately.
+
 ## Development setup
 
 Requires Rust, Python 3.11+, Maturin, and Linux bubblewrap (`bwrap`). The host kernel must permit the user, PID, IPC, and network namespaces used by the sandbox. Docker is not required.
@@ -20,6 +24,13 @@ export DEEPSEEK_API_KEY="..."
 ```
 
 The provider reads `DEEPSEEK_BASE_URL` and `DEEPSEEK_MODEL` when set. Defaults are `https://api.deepseek.com` and `deepseek-flash`. The key is never part of Runtime configuration or worker environment.
+
+To use the native OpenAI Chat Completions provider, set `OPENAI_API_KEY` and
+pass `Runtime(provider="openai", model="your-model-name", tools=[...])`.
+`OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`. Use a model supporting
+streamed Chat Completions and the options you supply. Both native providers
+handle tool calls in Rust. Pass a Python adapter as `model` with the default
+provider setting to use your own client.
 
 ## Example
 
@@ -47,6 +58,7 @@ runtime = Runtime(
                 "additionalProperties": False,
             },
             sandbox=SandboxPolicy(read_roots=(str(workspace),)),
+            parallel_safe=True,
         ),
     ]
 )
@@ -60,12 +72,59 @@ print(result.text)
 from pathlib import Path
 
 def read_text(path: str) -> str:
+    """Read a UTF-8 text file from the workspace."""
     return Path(path).read_text(encoding="utf-8")
 ```
 
+The explicit constructor above gives you full control over the schema. For
+the same registration with less boilerplate, put `app/tools` on the host's
+Python import path and use this in place of the `PythonTool(...)` definition.
+Only import trusted modules this way. Importing the function and resolving
+its annotations run on the host, outside the worker sandbox.
+
+```python
+from my_tools import read_text
+
+tool = PythonTool.from_function(
+    read_text,
+    import_roots=(str(tool_source),),
+    sandbox=SandboxPolicy(read_roots=(str(workspace),)),
+    parallel_safe=True,
+)
+runtime = Runtime(tools=[tool])
+```
+
+The helper uses the first docstring line as the description and skips
+parameter descriptions. Annotate keyword-callable parameters with `str`,
+`int`, `float`, `bool`, `list[T]` or `dict[str, T]`. Defaults make keys
+optional. `Optional[T]` and `T | None` also allow JSON `null` and make a key
+optional in the schema. Give such parameters a Python default (for example,
+`limit: int | None = None`) so the function can be called when a key is omitted.
+
 The worker's current directory is the first writable root, or the first read-only root when no writable root is configured. In the example that is the `workspace` directory, so `path="report.txt"` resolves inside that root.
 
-`runtime.stream(prompt)` yields `RuntimeEvent` objects. Python callables must be top-level importable functions. The sandbox mounts only configured tool source, Python runtime roots, and declared data roots. Files are read-only unless included in `write_roots`. Worker network access is disabled.
+`runtime.stream(prompt)` yields `RuntimeEvent` objects. Python callables must be top-level importable functions. The worker can read system libraries, whole Python prefixes, tool source and declared data roots. Use `write_roots` for persistent outputs.
+
+Each tool defaults to `network="deny"`. To grant one tool network access,
+pass `sandbox=SandboxPolicy(network="allow")` to that `PythonTool`. This shares
+the runtime's network namespace, including loopback and internal services.
+There is no destination filter. Only grant access to tools you trust with
+the data they can read. See [network permissions](docs/security.md#network-permissions).
+
+## Concurrent tool calls
+
+`PythonTool` defaults to `parallel_safe=False`. The example opts in because
+it assumes the input files stay unchanged during the batch. Set
+`parallel_safe=True` only when calls can safely overlap, including repeated
+calls to the same tool. Keep tools serial if they share output files, read
+another call's output, or depend on execution order. Empty `write_roots`
+alone cannot guarantee stable inputs.
+
+Within a batch, adjacent opted-in calls may overlap. The runtime limits
+concurrency to four calls by default (`Runtime(max_concurrency=4)`).
+A serial call waits for earlier
+calls to finish and blocks later calls until it returns. Results reach the
+model in request order. Separate runs can still overlap.
 
 ## Security scope
 
@@ -74,3 +133,23 @@ Rust validates tool names, arguments, schemas, limits, and allowed roots. It bui
 The first release fails when bubblewrap or the required namespaces are unavailable. The sandbox protects Python tool workers, not the Python host or model adapter. It does not use Docker and does not yet provide cgroup CPU or memory quotas.
 
 The sandbox integration test runs a real Python worker inside bubblewrap and verifies that it can read an allowed file while an outside canary remains inaccessible.
+
+## Wheel and Linux CI
+
+Build locally with `maturin build --locked --release -i python3.12`. Maturin audits
+the host ABI. The Linux workflow uses a manylinux_2_28 x86_64 build image for
+the CPython 3.12 artifact. Bubblewrap remains a system prerequisite.
+
+Provision two disposable, trusted self-hosted Linux x64 runners for the workflow.
+Both need bubblewrap with `--bind-fd`, `--ro-bind-fd`, seccomp and working user,
+PID, IPC and network namespaces. Missing capabilities fail the job.
+
+- `r-runtime-sandbox` needs stable Rust and Python 3.11+ on PATH.
+- `r-runtime-wheel` starts without a checkout or Rust. Set `CONDA_PYTHON` and
+  `PYENV_PYTHON` to absolute paths to independent conda and pyenv CPython 3.12
+  installations with venv and pip support. Use a shared build for pyenv.
+  The job installs the artifact offline into fresh environments and runs
+  a local model → sandboxed tool → model round trip without API keys.
+
+Run `python -m unittest discover -s tests/integration -v` with the extension
+installed to exercise a temporary standalone interpreter locally.

@@ -45,6 +45,10 @@ impl ModelProvider for PythonModelProvider {
                         if is_stop {
                             break;
                         }
+                        // Keep exception details private, including credentials in SDK errors.
+                        if ModelError::looks_like_context_limit(&error.to_string()) {
+                            Err(ModelError::Protocol("context length exceeded".into()))?
+                        }
                         Err(ModelError::Transport(
                             "Python model adapter raised an exception".into(),
                         ))?

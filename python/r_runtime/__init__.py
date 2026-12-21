@@ -10,7 +10,8 @@ from .model import ModelAdapter, ModelEvent, ModelRequest
 from .runtime import Runtime
 from .tools import PythonTool, SandboxPolicy
 
-__all__ = [
+# Changes require the compatibility review documented in docs/architecture.md.
+__all__ = (
     "ModelError",
     "ModelAdapter",
     "ModelEvent",
@@ -24,4 +25,4 @@ __all__ = [
     "SandboxPolicy",
     "ToolError",
     "ToolRegistrationError",
-]
+)

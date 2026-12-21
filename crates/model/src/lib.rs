@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use async_stream::try_stream;
 use async_trait::async_trait;
 use futures_core::Stream;
+use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
 use reqwest::{header, Url};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,59 @@ pub enum ModelError {
     Transport(String),
     #[error("invalid model response: {0}")]
     Protocol(String),
+}
+
+impl ModelError {
+    /// Network failures and transient provider responses can be retried safely
+    /// before any streamed output is delivered.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Transport(_) => true,
+            Self::Http { status, .. } => matches!(status, 408 | 425 | 429 | 500..=599),
+            Self::Configuration(_) | Self::Protocol(_) => false,
+        }
+    }
+
+    pub fn retry_reason(&self) -> String {
+        match self {
+            Self::Transport(_) => "transport failure".to_owned(),
+            Self::Http { status, .. } => format!("HTTP {status}"),
+            Self::Configuration(_) => "configuration error".to_owned(),
+            Self::Protocol(_) => "protocol error".to_owned(),
+        }
+    }
+
+    pub fn is_context_limit(&self) -> bool {
+        match self {
+            Self::Http {
+                status: 400 | 413 | 422,
+                message,
+            }
+            | Self::Protocol(message)
+            | Self::Transport(message) => Self::looks_like_context_limit(message),
+            _ => false,
+        }
+    }
+
+    pub fn looks_like_context_limit(message: &str) -> bool {
+        let message = message.to_ascii_lowercase().replace(['_', '-'], " ");
+        if message.contains("rate limit") || message.contains("per minute") {
+            return false;
+        }
+        [
+            "context length",
+            "exceeds the context",
+            "context window",
+            "context limit",
+            "prompt too long",
+            "prompt is too long",
+            "too many tokens",
+            "token limit",
+            "maximum number of tokens",
+        ]
+        .iter()
+        .any(|pattern| message.contains(pattern))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,22 +193,100 @@ pub struct TokenUsage {
     pub total_tokens: u64,
 }
 
+pub struct ProviderFailover {
+    pub from_provider: String,
+    pub to_provider: String,
+    pub reason: String,
+}
+
+pub type OnFailover<'a> =
+    dyn Fn(ProviderFailover) -> BoxFuture<'a, ModelResult<()>> + Send + Sync + 'a;
+
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream>;
+
+    /// Check the first poll too, so neither retries nor fallback replay visible output.
+    async fn open(
+        &self,
+        request: ModelRequest,
+        _on_failover: &OnFailover<'_>,
+    ) -> ModelResult<ModelStream> {
+        let mut stream = Box::pin(self.stream(request).await?.peekable());
+        if let Some(Err(error)) = stream.as_mut().peek().await {
+            return Err(error.clone());
+        }
+        Ok(stream)
+    }
 }
 
-/// DeepSeek's OpenAI-compatible Chat Completions provider.
-pub struct DeepSeekProvider {
+pub struct FallbackTarget {
+    pub name: String,
+    pub model: String,
+    pub provider: Arc<dyn ModelProvider>,
+}
+
+pub struct FallbackModelProvider {
+    targets: Vec<FallbackTarget>,
+}
+
+impl FallbackModelProvider {
+    pub fn new(targets: Vec<FallbackTarget>) -> ModelResult<Self> {
+        if targets.is_empty() {
+            return Err(ModelError::Configuration("provider list is empty".into()));
+        }
+        Ok(Self { targets })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for FallbackModelProvider {
+    async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
+        self.open(request, &|_| Box::pin(async { Ok(()) })).await
+    }
+
+    async fn open(
+        &self,
+        mut request: ModelRequest,
+        on_failover: &OnFailover<'_>,
+    ) -> ModelResult<ModelStream> {
+        let mut targets = self.targets.iter().peekable();
+        while let Some(target) = targets.next() {
+            request.model = Some(target.model.clone());
+            let Some(next) = targets.peek() else {
+                return target.provider.open(request, on_failover).await;
+            };
+            match target.provider.open(request.clone(), on_failover).await {
+                Err(error) if error.is_retryable() => {
+                    on_failover(ProviderFailover {
+                        from_provider: target.name.clone(),
+                        to_provider: next.name.clone(),
+                        reason: error.retry_reason(),
+                    })
+                    .await?;
+                }
+                result => return result,
+            }
+        }
+        unreachable!("the provider list is nonempty")
+    }
+}
+
+/// DeepSeek's Chat Completions dialect.
+#[derive(Debug)]
+pub struct DeepSeekProvider(OpenAIProvider);
+
+/// Streaming OpenAI Chat Completions.
+pub struct OpenAIProvider {
     client: reqwest::Client,
     endpoint: Url,
     model: String,
     api_key: String,
 }
 
-impl fmt::Debug for DeepSeekProvider {
+impl fmt::Debug for OpenAIProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DeepSeekProvider")
+        f.debug_struct("OpenAIProvider")
             .field("endpoint", &self.endpoint)
             .field("model", &self.model)
             .field("api_key", &"[REDACTED]")
@@ -170,6 +302,51 @@ impl DeepSeekProvider {
         let base_url =
             std::env::var("DEEPSEEK_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
         let model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
+        Self::new(api_key, base_url, model)
+    }
+
+    pub fn new(
+        api_key: impl Into<String>,
+        base_url: impl AsRef<str>,
+        model: impl Into<String>,
+    ) -> ModelResult<Self> {
+        OpenAIProvider::new(api_key, base_url, model).map(Self)
+    }
+
+    pub fn model(&self) -> &str {
+        self.0.model()
+    }
+
+    fn request_body(&self, request: &ModelRequest) -> Value {
+        let mut body = request_body(request, self.model());
+        // Avoid replaying hidden reasoning fields in tool-call messages.
+        body["thinking"] = json!({"type": "disabled"});
+        body
+    }
+}
+
+#[async_trait]
+impl ModelProvider for DeepSeekProvider {
+    async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
+        validate_request(&request)?;
+        self.0.send(self.request_body(&request)).await
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAIProvider {
+    async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
+        validate_request(&request)?;
+        self.send(request_body(&request, self.model())).await
+    }
+}
+
+impl OpenAIProvider {
+    pub fn from_env(model: impl Into<String>) -> ModelResult<Self> {
+        let api_key = std::env::var("OPENAI_API_KEY")
+            .map_err(|_| ModelError::Configuration("OPENAI_API_KEY is not set".into()))?;
+        let base_url = std::env::var("OPENAI_BASE_URL")
+            .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
         Self::new(api_key, base_url, model)
     }
 
@@ -213,13 +390,8 @@ impl DeepSeekProvider {
     pub fn model(&self) -> &str {
         &self.model
     }
-}
 
-#[async_trait]
-impl ModelProvider for DeepSeekProvider {
-    async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
-        validate_request(&request)?;
-        let body = request_body(&request, &self.model);
+    async fn send(&self, body: Value) -> ModelResult<ModelStream> {
         let response = self
             .client
             .post(self.endpoint.clone())
@@ -296,6 +468,14 @@ fn apply_completion_data(
 ) -> ModelResult<Vec<ModelEvent>> {
     let parsed: CompletionChunk = serde_json::from_str(data)
         .map_err(|err| ModelError::Protocol(format!("invalid SSE JSON: {err}")))?;
+    if let Some(error) = parsed.error {
+        let message = if ModelError::looks_like_context_limit(&error.to_string()) {
+            "context length exceeded"
+        } else {
+            "provider returned an SSE error"
+        };
+        return Err(ModelError::Protocol(message.into()));
+    }
     let mut events = Vec::new();
     if let Some(value) = parsed.usage {
         *usage = Some(value.into());
@@ -447,9 +627,6 @@ fn request_body(request: &ModelRequest, default_model: &str) -> Value {
         "model": request.model.as_deref().unwrap_or(default_model),
         "messages": messages.collect::<Vec<_>>(),
         "stream": true,
-        // DeepSeek thinking mode can require replaying hidden reasoning fields
-        // in every assistant tool-call message. V1 intentionally disables it.
-        "thinking": { "type": "disabled" },
     });
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
@@ -619,6 +796,7 @@ impl ToolCallBuilder {
 
 #[derive(Deserialize)]
 struct CompletionChunk {
+    error: Option<Value>,
     #[serde(default)]
     choices: Vec<Choice>,
     usage: Option<ApiUsage>,
@@ -675,6 +853,24 @@ mod tests {
     use futures_util::TryStreamExt;
 
     #[test]
+    fn stream_context_errors_are_recognized_without_exposing_the_body() {
+        let error = apply_completion_data(
+            r#"{"error":{"code":"context_length_exceeded","message":"private"}}"#,
+            &mut BTreeMap::new(),
+            &mut None,
+            &mut None,
+        )
+        .unwrap_err();
+        assert!(error.is_context_limit());
+        assert!(!error.to_string().contains("private"));
+        assert!(!ModelError::Http {
+            status: 429,
+            message: "Token limit exceeded per minute".into(),
+        }
+        .is_context_limit());
+    }
+
+    #[test]
     fn sse_decoder_handles_chunk_boundaries_and_keepalives() {
         let mut decoder = SseDecoder::default();
         assert!(decoder
@@ -726,7 +922,7 @@ mod tests {
         assert!(!debug.contains("unit-test-secret"));
         assert!(debug.contains("[REDACTED]"));
         assert_eq!(provider.model(), DEFAULT_MODEL);
-        assert!(provider.endpoint.as_str().ends_with("/chat/completions"));
+        assert!(provider.0.endpoint.as_str().ends_with("/chat/completions"));
     }
 
     #[test]
@@ -749,7 +945,14 @@ mod tests {
             temperature: None,
             max_tokens: None,
         };
-        let body = request_body(&request, DEFAULT_MODEL);
+        let openai =
+            OpenAIProvider::new("test-key", "https://example.org/v1", "test-model").unwrap();
+        let body = request_body(&request, openai.model());
+        assert_eq!(body["model"], "test-model");
+        assert!(body.get("thinking").is_none());
+        assert_eq!(openai.endpoint.path(), "/v1/chat/completions");
+        let provider = DeepSeekProvider::new("test-key", DEFAULT_BASE_URL, DEFAULT_MODEL).unwrap();
+        let body = provider.request_body(&request);
         assert_eq!(body["model"], DEFAULT_MODEL);
         assert_eq!(body["stream"], true);
         assert_eq!(body["thinking"]["type"], "disabled");
@@ -813,6 +1016,15 @@ mod tests {
 
     #[tokio::test]
     async fn deepseek_provider_decodes_mocked_stream_and_sends_tool_request() {
+        check_stream(true).await;
+    }
+
+    #[tokio::test]
+    async fn openai_provider_decodes_mocked_stream_and_sends_tool_request() {
+        check_stream(false).await;
+    }
+
+    async fn check_stream(deepseek: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -853,7 +1065,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!(body["model"], DEFAULT_MODEL);
-            assert_eq!(body["thinking"]["type"], "disabled");
+            if deepseek {
+                assert_eq!(body["thinking"]["type"], "disabled");
+            } else {
+                assert!(body.get("thinking").is_none());
+                assert!(header_text.starts_with("POST /v1/chat/completions "));
+            }
             assert_eq!(body["tools"][0]["function"]["name"], "read_text");
 
             let response_body = concat!(
@@ -870,8 +1087,17 @@ mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
         });
 
-        let provider =
-            DeepSeekProvider::new("test-key", format!("http://{address}"), DEFAULT_MODEL).unwrap();
+        let provider: Box<dyn ModelProvider> = if deepseek {
+            Box::new(
+                DeepSeekProvider::new("test-key", format!("http://{address}"), DEFAULT_MODEL)
+                    .unwrap(),
+            )
+        } else {
+            Box::new(
+                OpenAIProvider::new("test-key", format!("http://{address}/v1"), DEFAULT_MODEL)
+                    .unwrap(),
+            )
+        };
         let request = ModelRequest {
             model: None,
             messages: vec![Message::user("read a file")],
@@ -907,5 +1133,192 @@ mod tests {
             } if reason == "tool_calls"
         ));
         server.await.unwrap();
+    }
+
+    fn model_request() -> ModelRequest {
+        ModelRequest {
+            model: None,
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+        }
+    }
+
+    fn failover_recorder() -> (
+        Arc<Mutex<Vec<ProviderFailover>>>,
+        impl Fn(ProviderFailover) -> BoxFuture<'static, ModelResult<()>> + Send + Sync,
+    ) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&events);
+        let callback = move |change: ProviderFailover| -> BoxFuture<'static, ModelResult<()>> {
+            let log = Arc::clone(&log);
+            Box::pin(async move {
+                log.lock().unwrap().push(change);
+                Ok(())
+            })
+        };
+        (events, callback)
+    }
+
+    fn target(
+        name: &str,
+        model: &str,
+        results: Vec<ModelResult<ModelEvent>>,
+    ) -> (FallbackTarget, Arc<MockModelProvider>) {
+        let provider = Arc::new(MockModelProvider::with_results(results));
+        (
+            FallbackTarget {
+                name: name.into(),
+                model: model.into(),
+                provider: provider.clone(),
+            },
+            provider,
+        )
+    }
+
+    #[tokio::test]
+    async fn fallback_retries_open_on_next_provider_and_reports_failover() {
+        let (first, first_provider) = target(
+            "primary",
+            "model-a",
+            vec![Err(ModelError::Http {
+                status: 429,
+                message: "rate limited".into(),
+            })],
+        );
+        let (second, second_provider) = target(
+            "backup",
+            "model-b",
+            vec![Ok(ModelEvent::TextDelta("from backup".into()))],
+        );
+        let provider = FallbackModelProvider::new(vec![first, second]).unwrap();
+        let (failovers, on_failover) = failover_recorder();
+        let stream = provider.open(model_request(), &on_failover).await.unwrap();
+        let events = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(events, vec![ModelEvent::TextDelta("from backup".into())]);
+        let failovers = failovers.lock().unwrap();
+        assert_eq!(failovers.len(), 1);
+        assert_eq!(failovers[0].from_provider, "primary");
+        assert_eq!(failovers[0].to_provider, "backup");
+        assert_eq!(failovers[0].reason, "HTTP 429");
+        assert_eq!(
+            first_provider.requests()[0].model.as_deref(),
+            Some("model-a")
+        );
+        assert_eq!(
+            second_provider.requests()[0].model.as_deref(),
+            Some("model-b")
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_does_not_switch_on_non_retryable_open_error() {
+        let (first, _) = target(
+            "primary",
+            "model-a",
+            vec![Err(ModelError::Configuration("bad key".into()))],
+        );
+        let (second, second_provider) = target(
+            "backup",
+            "model-b",
+            vec![Ok(ModelEvent::TextDelta("never".into()))],
+        );
+        let provider = FallbackModelProvider::new(vec![first, second]).unwrap();
+        let (failovers, on_failover) = failover_recorder();
+        let error = provider
+            .open(model_request(), &on_failover)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, ModelError::Configuration(_)));
+        assert!(second_provider.requests().is_empty());
+        assert!(failovers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fallback_does_not_switch_after_stream_output_starts() {
+        let (first, _) = target(
+            "primary",
+            "model-a",
+            vec![
+                Ok(ModelEvent::TextDelta("partial".into())),
+                Err(ModelError::Transport("dropped".into())),
+            ],
+        );
+        let (second, second_provider) = target(
+            "backup",
+            "model-b",
+            vec![Ok(ModelEvent::TextDelta("other".into()))],
+        );
+        let provider = FallbackModelProvider::new(vec![first, second]).unwrap();
+        let (failovers, on_failover) = failover_recorder();
+        let stream = provider.open(model_request(), &on_failover).await.unwrap();
+        let events: Vec<ModelResult<ModelEvent>> = stream.collect().await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].as_ref().unwrap(),
+            &ModelEvent::TextDelta("partial".into())
+        );
+        assert!(matches!(events[1], Err(ModelError::Transport(_))));
+        assert!(second_provider.requests().is_empty());
+        assert!(failovers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fallback_propagates_last_error_when_all_providers_fail() {
+        let (first, _) = target(
+            "primary",
+            "model-a",
+            vec![Err(ModelError::Http {
+                status: 500,
+                message: "first".into(),
+            })],
+        );
+        let (second, _) = target(
+            "backup",
+            "model-b",
+            vec![Err(ModelError::Http {
+                status: 503,
+                message: "last".into(),
+            })],
+        );
+        let provider = FallbackModelProvider::new(vec![first, second]).unwrap();
+        let (failovers, on_failover) = failover_recorder();
+        let error = provider
+            .open(model_request(), &on_failover)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, ModelError::Http { status: 503, .. }));
+        let failovers = failovers.lock().unwrap();
+        assert_eq!(failovers.len(), 1);
+        assert_eq!(failovers[0].from_provider, "primary");
+        assert_eq!(failovers[0].to_provider, "backup");
+    }
+
+    #[tokio::test]
+    async fn fallback_uses_first_target_model_without_switching_when_healthy() {
+        let (first, first_provider) = target(
+            "primary",
+            "model-a",
+            vec![Ok(ModelEvent::TextDelta("first".into()))],
+        );
+        let (second, second_provider) = target(
+            "backup",
+            "model-b",
+            vec![Ok(ModelEvent::TextDelta("second".into()))],
+        );
+        let provider = FallbackModelProvider::new(vec![first, second]).unwrap();
+        let (failovers, on_failover) = failover_recorder();
+        let stream = provider.open(model_request(), &on_failover).await.unwrap();
+        let events = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(events, vec![ModelEvent::TextDelta("first".into())]);
+        assert_eq!(
+            first_provider.requests()[0].model.as_deref(),
+            Some("model-a")
+        );
+        assert!(second_provider.requests().is_empty());
+        assert!(failovers.lock().unwrap().is_empty());
     }
 }

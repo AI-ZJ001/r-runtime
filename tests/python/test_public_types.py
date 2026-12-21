@@ -1,7 +1,36 @@
 import unittest
 from pathlib import Path
 
-from r_runtime.tools import PythonTool, SandboxPolicy
+import r_runtime
+from r_runtime import PythonTool, SandboxPolicy, ToolRegistrationError
+
+
+def fixture_function(source: str, name: str | None = None, module: str = "fixture_module"):
+    namespace = {"__name__": module}
+    exec(source, namespace)
+    if name is not None:
+        return namespace[name]
+    return next(
+        value
+        for value in namespace.values()
+        if getattr(value, "__module__", None) == module
+        and not isinstance(value, type)
+        and callable(value)
+    )
+
+
+class PublicApiTests(unittest.TestCase):
+    def test_frozen_exports(self):
+        expected = {
+            "ModelAdapter", "ModelError", "ModelEvent", "ModelRequest",
+            "PythonTool", "RRuntimeError", "RunResult", "Runtime", "RuntimeEvent",
+            "SandboxError", "SandboxPolicy", "ToolError", "ToolRegistrationError",
+        }
+        self.assertCountEqual(r_runtime.__all__, expected)
+        for name in expected:
+            value = getattr(r_runtime, name)
+            self.assertIsInstance(value, type)
+            self.assertFalse(value.__module__.startswith("r_runtime._"))
 
 
 class SandboxPolicyTests(unittest.TestCase):
@@ -11,9 +40,12 @@ class SandboxPolicyTests(unittest.TestCase):
         self.assertGreater(policy.timeout_ms, 0)
         self.assertGreater(policy.memory_limit_bytes, 0)
 
-    def test_rejects_network_allow_and_relative_roots(self):
-        with self.assertRaises(ValueError):
-            SandboxPolicy(network="allow")
+    def test_network_access_requires_explicit_allow(self):
+        self.assertEqual(SandboxPolicy(network="allow").network, "allow")
+        with self.assertRaisesRegex(ValueError, "network"):
+            SandboxPolicy(network="unknown")
+
+    def test_rejects_relative_roots_and_zero_timeout(self):
         with self.assertRaises(ValueError):
             SandboxPolicy(read_roots=("workspace",))
         with self.assertRaises(ValueError):
@@ -43,6 +75,159 @@ class PythonToolTests(unittest.TestCase):
         )
         self.assertFalse(tool.parallel_safe)
         self.assertEqual(tool.sandbox.network, "deny")
+
+
+class PythonToolFromFunctionTests(unittest.TestCase):
+    roots = (str(Path.cwd()),)
+
+    def test_basic_schema_from_signature_and_docstring(self):
+        fn = fixture_function(
+            "def compute(name: str, count: int, ratio: float, flag: bool) -> str:\n"
+            "    \"\"\"Summarize values.\"\"\"\n"
+            "    return name\n"
+        )
+        tool = PythonTool.from_function(fn, import_roots=self.roots)
+        self.assertEqual(tool.name, "compute")
+        self.assertEqual(tool.import_path, "fixture_module:compute")
+        self.assertEqual(tool.description, "Summarize values.")
+        self.assertEqual(tool.sandbox, SandboxPolicy())
+        self.assertFalse(tool.parallel_safe)
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "count": {"type": "integer"},
+                    "ratio": {"type": "number"},
+                    "flag": {"type": "boolean"},
+                },
+                "required": ["name", "count", "ratio", "flag"],
+                "additionalProperties": False,
+            },
+        )
+
+    def test_defaults_are_optional_but_keep_their_type(self):
+        fn = fixture_function(
+            "def fetch(limit: int = 5, label: str = 'x') -> str:\n"
+            "    return label\n"
+        )
+        tool = PythonTool.from_function(fn, import_roots=self.roots)
+        self.assertEqual(
+            tool.input_schema["properties"],
+            {"limit": {"type": "integer"}, "label": {"type": "string"}},
+        )
+        self.assertEqual(tool.input_schema["required"], [])
+
+    def test_optional_and_nullable_annotations(self):
+        fn = fixture_function(
+            "from typing import Optional\n"
+            "def search(query: str, limit: int | None = None, offset: Optional[int] = None) -> str:\n"
+            "    return query\n"
+        )
+        tool = PythonTool.from_function(fn, import_roots=self.roots)
+        nullable = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+        self.assertEqual(tool.input_schema["properties"]["limit"], nullable)
+        self.assertEqual(tool.input_schema["properties"]["offset"], nullable)
+        self.assertEqual(tool.input_schema["required"], ["query"])
+
+    def test_nullable_without_default_is_not_required_in_schema(self):
+        fn = fixture_function(
+            "def search(query: str, maybe: str | None) -> str:\n"
+            "    return query\n"
+        )
+        tool = PythonTool.from_function(fn, import_roots=self.roots)
+        self.assertEqual(
+            tool.input_schema["properties"]["maybe"],
+            {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        )
+        self.assertEqual(tool.input_schema["required"], ["query"])
+
+    def test_nested_container_schemas(self):
+        fn = fixture_function(
+            "def nested(tags: list[str], counts: dict[str, int], rows: list[dict[str, list[float]]]) -> str:\n"
+            "    return ''\n"
+        )
+        tool = PythonTool.from_function(fn, import_roots=self.roots)
+        self.assertEqual(
+            tool.input_schema["properties"],
+            {
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "counts": {
+                    "type": "object",
+                    "additionalProperties": {"type": "integer"},
+                },
+                "rows": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                        },
+                    },
+                },
+            },
+        )
+
+    def test_multiline_docstring_uses_only_first_line(self):
+        fn = fixture_function(
+            "def documented() -> str:\n"
+            "    \"\"\"First line summary.\n\n"
+            "    More detail here.\n"
+            "    Second line.\n"
+            "    \"\"\"\n"
+            "    return ''\n"
+        )
+        tool = PythonTool.from_function(fn, import_roots=self.roots)
+        self.assertEqual(tool.description, "First line summary.")
+
+    def test_name_override_and_options(self):
+        fn = fixture_function(
+            "def original(value: int) -> int:\n"
+            "    return value\n"
+        )
+        sandbox = SandboxPolicy(timeout_ms=5_000)
+        tool = PythonTool.from_function(
+            fn,
+            name="custom",
+            import_roots=self.roots,
+            sandbox=sandbox,
+            parallel_safe=True,
+        )
+        self.assertEqual(tool.name, "custom")
+        self.assertEqual(tool.import_path, "fixture_module:original")
+        self.assertEqual(tool.sandbox, sandbox)
+        self.assertTrue(tool.parallel_safe)
+
+    def test_rejects_invalid_functions_and_annotations(self):
+        def nested(value: int) -> int:
+            return value
+
+        invalid = [
+            nested,
+            lambda value: value,
+            fixture_function(
+                "def f(x: int) -> int:\n    return x\n", module="__main__"
+            ),
+            fixture_function("def f(x: int, /) -> int:\n    return x\n"),
+            fixture_function("def f(*args: int) -> int:\n    return 0\n"),
+            fixture_function("def f(**kwargs: int) -> int:\n    return 0\n"),
+            fixture_function("def f(x) -> str:\n    return str(x)\n"),
+            fixture_function(
+                "class Custom:\n    pass\n"
+                "def f(value: Custom) -> str:\n    return ''\n"
+            ),
+            fixture_function("def f(value: set[int]) -> str:\n    return ''\n"),
+            fixture_function("def f(value: int | str) -> str:\n    return ''\n"),
+            fixture_function(
+                "def f(value: int | str | None = None) -> str:\n    return ''\n"
+            ),
+        ]
+        for fn in invalid:
+            with self.subTest(fn=getattr(fn, "__qualname__", fn)):
+                with self.assertRaises(ToolRegistrationError):
+                    PythonTool.from_function(fn, import_roots=self.roots)
 
 
 if __name__ == "__main__":

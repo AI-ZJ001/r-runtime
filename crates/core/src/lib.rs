@@ -1,13 +1,126 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::StreamExt;
-use r_runtime_model::{Message, ModelEvent, ModelProvider, ModelRequest, ToolCall};
+use r_runtime_model::{
+    Message, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelStream, OnFailover, Role,
+    ToolCall, ToolDefinition,
+};
+use r_runtime_protocol::ModelTokenUsage;
 use r_runtime_protocol::{RunResult, RuntimeConfig, RuntimeEvent};
 use r_runtime_tools::{ToolError, ToolExecutor, ToolScheduler};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
+use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use uuid::Uuid;
+
+/// A completed model turn may end in a batch waiting for more tool budget.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunCheckpoint {
+    pub messages: Vec<Message>,
+    pub turns: u32,
+    pub tool_calls: u32,
+    pub text: String,
+}
+
+impl RunCheckpoint {
+    fn conversation_bytes(&self) -> usize {
+        // The cumulative text also includes assistant messages evicted by trimming.
+        self.text.len()
+            + self
+                .messages
+                .iter()
+                .filter(|m| m.role != Role::Assistant)
+                .filter_map(|m| m.content.as_ref())
+                .map(String::len)
+                .sum::<usize>()
+    }
+
+    fn validate(&self) -> Result<(), ModelError> {
+        let invalid = || ModelError::Protocol("invalid run checkpoint".into());
+        let mut history = self.messages.iter().peekable();
+        if history.peek().is_some_and(|m| m.role == Role::System) {
+            history.next();
+        }
+        if history.next().is_none_or(|m| m.role != Role::User) {
+            return Err(invalid());
+        }
+        if history.peek().is_none() && self.turns > 0 {
+            return Err(invalid());
+        }
+        for message in &self.messages {
+            let valid = match message.role {
+                Role::Assistant => !message.tool_calls.is_empty() && message.tool_call_id.is_none(),
+                _ => {
+                    message.content.is_some()
+                        && message.tool_calls.is_empty()
+                        && (message.role == Role::Tool) == message.tool_call_id.is_some()
+                }
+            };
+            if !valid {
+                return Err(invalid());
+            }
+            if matches!(message.role, Role::System | Role::User)
+                && message
+                    .content
+                    .as_ref()
+                    .is_some_and(|s| s.len() > 1024 * 1024)
+            {
+                return Err(ModelError::Protocol("input exceeds 1 MiB".into()));
+            }
+        }
+        if self.conversation_bytes() > 16 * 1024 * 1024 {
+            return Err(ModelError::Protocol("run context exceeds 16 MiB".into()));
+        }
+        // Only the final assistant batch can be pending. Earlier ones must be complete.
+        let mut turns = self.turns;
+        let mut calls = self.tool_calls;
+        let mut text = self.text.as_str();
+        while let Some(assistant) = history.next() {
+            if assistant.role != Role::Assistant {
+                return Err(invalid());
+            }
+            turns = turns.checked_sub(1).ok_or_else(invalid)?;
+            if history.peek().is_none() {
+                break;
+            }
+            for call in &assistant.tool_calls {
+                let result = history.next().ok_or_else(invalid)?;
+                if result.tool_call_id.as_ref() != Some(&call.id) {
+                    return Err(invalid());
+                }
+                calls = calls.checked_sub(1).ok_or_else(invalid)?;
+            }
+        }
+        for assistant in self
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| m.role == Role::Assistant)
+        {
+            text = text
+                .strip_suffix(assistant.content.as_deref().unwrap_or_default())
+                .ok_or_else(invalid)?;
+        }
+        if turns > calls || (turns == 0 && (calls != 0 || !text.is_empty())) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for RunCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunCheckpoint")
+            .field("turns", &self.turns)
+            .field("tool_calls", &self.tool_calls)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -16,15 +129,26 @@ pub enum RuntimeError {
     #[error(transparent)]
     Tool(#[from] ToolError),
     #[error("run was cancelled")]
-    Cancelled,
+    Cancelled(Box<RunCheckpoint>),
     #[error("event receiver was dropped")]
     EventStreamClosed,
     #[error("model stream ended without a completion event")]
     IncompleteModelStream,
     #[error("maximum model turns reached ({0})")]
-    TurnLimit(u32),
+    TurnLimit(u32, Box<RunCheckpoint>),
     #[error("maximum tool calls reached ({0})")]
-    ToolCallLimit(u32),
+    ToolCallLimit(u32, Box<RunCheckpoint>),
+}
+
+impl RuntimeError {
+    pub fn checkpoint(&self) -> Option<&RunCheckpoint> {
+        match self {
+            Self::Cancelled(state) | Self::TurnLimit(_, state) | Self::ToolCallLimit(_, state) => {
+                Some(state)
+            }
+            _ => None,
+        }
+    }
 }
 
 pub struct AgentRuntime<E> {
@@ -52,7 +176,35 @@ impl<E: ToolExecutor> AgentRuntime<E> {
         cancellation: CancellationToken,
         events: mpsc::Sender<RuntimeEvent>,
     ) -> Result<RunResult, RuntimeError> {
-        let result = self.run_inner(prompt, cancellation, events.clone()).await;
+        let mut messages = Vec::new();
+        if let Some(system) = self.config.system_prompt.as_deref() {
+            messages.push(Message::system(system));
+        }
+        messages.push(Message::user(prompt));
+        self.resume(
+            RunCheckpoint {
+                messages,
+                turns: 0,
+                tool_calls: 0,
+                text: String::new(),
+            },
+            cancellation,
+            events,
+        )
+        .await
+    }
+
+    pub async fn resume(
+        &self,
+        checkpoint: RunCheckpoint,
+        cancellation: CancellationToken,
+        events: mpsc::Sender<RuntimeEvent>,
+    ) -> Result<RunResult, RuntimeError> {
+        let run_span = tracing::info_span!("agent_run", run_id = tracing::field::Empty);
+        let result = self
+            .run_inner(checkpoint, cancellation, events.clone())
+            .instrument(run_span)
+            .await;
         if let Err(error) = &result {
             let _ = events
                 .send(RuntimeEvent::RunFailed {
@@ -65,16 +217,13 @@ impl<E: ToolExecutor> AgentRuntime<E> {
 
     async fn run_inner(
         &self,
-        prompt: String,
+        mut state: RunCheckpoint,
         cancellation: CancellationToken,
         events: mpsc::Sender<RuntimeEvent>,
     ) -> Result<RunResult, RuntimeError> {
         let run_id = Uuid::new_v4().to_string();
-        if prompt.len() > 1024 * 1024 {
-            return Err(
-                r_runtime_model::ModelError::Protocol("input exceeds 1 MiB".to_owned()).into(),
-            );
-        }
+        tracing::Span::current().record("run_id", run_id.as_str());
+        state.validate()?;
         emit(
             &events,
             RuntimeEvent::RunStarted {
@@ -83,36 +232,64 @@ impl<E: ToolExecutor> AgentRuntime<E> {
         )
         .await?;
 
-        let mut messages = vec![Message::user(prompt)];
-        let mut final_text = String::new();
-        let mut conversation_bytes = messages[0]
-            .content
-            .as_ref()
-            .map_or(0, |content| content.len());
-        let mut tool_call_count = 0_u32;
+        let tools = self.scheduler.registry().model_definitions();
+        let tool_tokens = serde_json::to_string(&tools)
+            .map_err(|err| ModelError::Protocol(err.to_string()))?
+            .chars()
+            .count()
+            .div_ceil(4);
+        let budget = self.config.max_context_tokens.saturating_sub(tool_tokens);
 
-        for turn in 1..=self.config.max_turns {
+        loop {
             if cancellation.is_cancelled() {
-                return Err(RuntimeError::Cancelled);
+                return Err(RuntimeError::Cancelled(Box::new(state)));
             }
+            let pending = state.messages.last().filter(|m| m.role == Role::Assistant);
+            if state.turns > self.config.max_turns
+                || (state.turns == self.config.max_turns && pending.is_none())
+            {
+                return Err(RuntimeError::TurnLimit(
+                    self.config.max_turns,
+                    Box::new(state),
+                ));
+            }
+            let batch_size = pending.map_or(0, |m| m.tool_calls.len());
+            if batch_size.saturating_add(state.tool_calls as usize)
+                > self.config.max_tool_calls as usize
+            {
+                return Err(RuntimeError::ToolCallLimit(
+                    self.config.max_tool_calls,
+                    Box::new(state),
+                ));
+            }
+            if let Some(assistant) = pending {
+                let calls = assistant.tool_calls.clone();
+                self.execute_tools(&mut state, calls, &events, &cancellation)
+                    .await?;
+                continue;
+            }
+            let turn = state.turns + 1;
             emit(&events, RuntimeEvent::ModelStarted { turn }).await?;
-            let request = ModelRequest {
-                model: Some(self.config.model.clone()),
-                messages: messages.clone(),
-                tools: self.scheduler.registry().model_definitions(),
-                temperature: self.config.temperature,
-                max_tokens: self.config.max_tokens,
+            let turn_started = Instant::now();
+            trim_history(&mut state.messages, budget);
+            let model_result = tokio::select! {
+                _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled(Box::new(state))),
+                result = self.start_model_turn(
+                    &mut state.messages,
+                    &tools,
+                    turn,
+                    &events,
+                ) => result,
             };
-            let mut stream = tokio::select! {
-                _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
-                result = self.model.stream(request) => result?,
-            };
+            let mut stream = model_result?;
 
+            let mut conversation_bytes = state.conversation_bytes();
             let mut turn_text = String::new();
             let mut tool_calls = Vec::<ToolCall>::new();
             let mut completed = false;
+            let mut usage = None;
             while let Some(event) = tokio::select! {
-                _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
+                _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled(Box::new(state))),
                 item = stream.next() => item,
             } {
                 match event? {
@@ -130,7 +307,10 @@ impl<E: ToolExecutor> AgentRuntime<E> {
                     ModelEvent::ToolCall(call) => {
                         tool_calls.push(call);
                     }
-                    ModelEvent::Completed { .. } => {
+                    ModelEvent::Completed {
+                        usage: reported, ..
+                    } => {
+                        usage = reported;
                         completed = true;
                     }
                 }
@@ -138,80 +318,230 @@ impl<E: ToolExecutor> AgentRuntime<E> {
             if !completed {
                 return Err(RuntimeError::IncompleteModelStream);
             }
-            final_text.push_str(&turn_text);
+            emit(
+                &events,
+                RuntimeEvent::ModelFinished {
+                    turn,
+                    duration_ms: turn_started.elapsed().as_millis() as u64,
+                    usage: usage.map(|u| ModelTokenUsage {
+                        prompt_tokens: u.prompt_tokens,
+                        completion_tokens: u.completion_tokens,
+                        total_tokens: u.total_tokens,
+                    }),
+                },
+            )
+            .await?;
+            state.turns = turn;
+            state.text.push_str(&turn_text);
 
             if tool_calls.is_empty() {
-                messages.push(Message::assistant(turn_text.clone()));
                 emit(
                     &events,
                     RuntimeEvent::RunCompleted {
-                        text: final_text.clone(),
+                        text: state.text.clone(),
                     },
                 )
                 .await?;
                 return Ok(RunResult {
                     run_id,
-                    text: final_text,
+                    text: state.text,
                     turns: turn,
-                    tool_calls: tool_call_count,
+                    tool_calls: state.tool_calls,
                 });
             }
 
-            tool_call_count = tool_call_count.saturating_add(tool_calls.len() as u32);
-            if tool_call_count > self.config.max_tool_calls {
-                return Err(RuntimeError::ToolCallLimit(self.config.max_tool_calls));
-            }
-            let mut assistant = Message::assistant_tool_calls(tool_calls.clone());
+            let mut assistant = Message::assistant_tool_calls(tool_calls);
             assistant.content = (!turn_text.is_empty()).then_some(turn_text);
-            messages.push(assistant);
+            state.messages.push(assistant);
+        }
+    }
 
-            for call in &tool_calls {
-                emit(
-                    &events,
-                    RuntimeEvent::ToolStarted {
-                        tool_call_id: call.id.clone(),
-                        name: call.name.clone(),
-                    },
-                )
-                .await?;
-            }
-            let results = tokio::select! {
-                _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
-                results = self.scheduler.execute_batch(tool_calls, cancellation.child_token()) => results?,
-            };
-            for (call, result) in results {
-                let content = match result {
-                    Ok(value) => {
-                        serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned())
+    async fn execute_tools(
+        &self,
+        state: &mut RunCheckpoint,
+        tool_calls: Vec<ToolCall>,
+        events: &mpsc::Sender<RuntimeEvent>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RuntimeError> {
+        let mut conversation_bytes = state.conversation_bytes();
+        for call in &tool_calls {
+            emit(
+                events,
+                RuntimeEvent::ToolStarted {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                },
+            )
+            .await?;
+        }
+        // Let the scheduler return completed results even if cancellation interrupts the batch.
+        let results = self
+            .scheduler
+            .execute_batch_timed(tool_calls, cancellation.child_token())
+            .await?;
+        for (call, result, duration_ms) in results {
+            let content = match result {
+                Ok(value) => serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned()),
+                Err(ToolError::Timeout(name)) => serde_json::json!({
+                    "error": {
+                        "type": "tool_timeout",
+                        "message": format!("tool timed out: {}", name),
                     }
-                    Err(error) => serde_json::json!({
-                        "error": {
-                            "type": "tool_error",
-                            "message": error.to_string(),
-                        }
-                    })
-                    .to_string(),
-                };
-                if conversation_bytes.saturating_add(content.len()) > 16 * 1024 * 1024 {
-                    return Err(r_runtime_model::ModelError::Protocol(
-                        "run context exceeds 16 MiB".to_owned(),
-                    )
-                    .into());
-                }
-                conversation_bytes += content.len();
-                messages.push(Message::tool_result(call.id.clone(), content));
+                })
+                .to_string(),
+                Err(error) => serde_json::json!({
+                    "error": {
+                        "type": "tool_error",
+                        "message": error.to_string(),
+                    }
+                })
+                .to_string(),
+            };
+            if conversation_bytes.saturating_add(content.len()) > 16 * 1024 * 1024 {
+                return Err(r_runtime_model::ModelError::Protocol(
+                    "run context exceeds 16 MiB".to_owned(),
+                )
+                .into());
+            }
+            conversation_bytes += content.len();
+            state.tool_calls += 1;
+            state
+                .messages
+                .push(Message::tool_result(call.id.clone(), content));
+            emit(
+                events,
+                RuntimeEvent::ToolFinished {
+                    tool_call_id: call.id,
+                    name: call.name,
+                    duration_ms,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn start_model_turn(
+        &self,
+        messages: &mut Vec<Message>,
+        tools: &[ToolDefinition],
+        turn: u32,
+        events: &mpsc::Sender<RuntimeEvent>,
+    ) -> Result<ModelStream, RuntimeError> {
+        let max_attempts = self.config.max_model_retries.saturating_add(1).max(1);
+        let on_failover: &OnFailover<'_> = &|change| {
+            Box::pin(async move {
                 emit(
-                    &events,
-                    RuntimeEvent::ToolFinished {
-                        tool_call_id: call.id,
-                        name: call.name,
+                    events,
+                    RuntimeEvent::ProviderFailedOver {
+                        turn,
+                        from_provider: change.from_provider,
+                        to_provider: change.to_provider,
+                        reason: change.reason,
                     },
                 )
-                .await?;
+                .await
+                .map_err(|err| ModelError::Protocol(err.to_string()))
+            })
+        };
+        for attempt in 1..=max_attempts {
+            let model_span = tracing::info_span!("model_call", turn, attempt);
+            let result = self
+                .start_turn(messages, tools, on_failover)
+                .instrument(model_span)
+                .await;
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(error) if error.is_retryable() && attempt < max_attempts => {
+                    emit(
+                        events,
+                        RuntimeEvent::ModelRetrying {
+                            turn,
+                            attempt,
+                            max_attempts,
+                            reason: error.retry_reason(),
+                        },
+                    )
+                    .await?;
+                    let backoff = self
+                        .config
+                        .retry_backoff_ms
+                        .saturating_mul(1_u64 << attempt.saturating_sub(1).min(10));
+                    sleep(Duration::from_millis(backoff)).await;
+                }
+                Err(error) => return Err(error.into()),
             }
         }
-        Err(RuntimeError::TurnLimit(self.config.max_turns))
+        unreachable!("max_model_retries always permits at least one model attempt")
     }
+
+    async fn start_turn(
+        &self,
+        messages: &mut Vec<Message>,
+        tools: &[ToolDefinition],
+        on_failover: &OnFailover<'_>,
+    ) -> Result<ModelStream, ModelError> {
+        let request = |messages: &[Message]| ModelRequest {
+            model: Some(self.config.model.clone()),
+            messages: messages.to_vec(),
+            tools: tools.to_vec(),
+            temperature: self.config.temperature,
+            max_tokens: self.config.max_tokens,
+        };
+        match self.model.open(request(messages), on_failover).await {
+            Err(error) if error.is_context_limit() => {
+                trim_history(messages, 0);
+                self.model.open(request(messages), on_failover).await
+            }
+            result => result,
+        }
+    }
+}
+
+// Approximate one token per four characters plus framing for each message.
+fn estimated_tokens(message: &Message) -> usize {
+    let mut chars = message
+        .content
+        .as_deref()
+        .unwrap_or_default()
+        .chars()
+        .count();
+    if let Some(id) = &message.tool_call_id {
+        chars += id.chars().count();
+    }
+    for call in &message.tool_calls {
+        chars +=
+            call.id.chars().count() + call.name.chars().count() + call.arguments.chars().count();
+    }
+    4 + chars.div_ceil(4)
+}
+
+fn trim_history(messages: &mut Vec<Message>, budget: usize) {
+    // Pin both prompts and the newest assistant turn with all its tool results.
+    let mut turns = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, message)| (message.role == Role::Assistant).then_some(i));
+    let Some(first) = turns.next() else { return };
+    let Some(mut keep) = turns.next_back() else {
+        return;
+    };
+    let mut tokens = messages[..first]
+        .iter()
+        .chain(&messages[keep..])
+        .map(estimated_tokens)
+        .sum::<usize>();
+    for start in turns.rev().chain([first]) {
+        tokens += messages[start..keep]
+            .iter()
+            .map(estimated_tokens)
+            .sum::<usize>();
+        if tokens > budget {
+            break;
+        }
+        keep = start;
+    }
+    messages.drain(first..keep);
 }
 
 async fn emit(
@@ -232,7 +562,8 @@ mod tests {
     use async_trait::async_trait;
     use futures::stream;
     use r_runtime_model::{
-        ModelError, ModelEvent, ModelProvider, ModelRequest, ModelResult, ModelStream, ToolCall,
+        FallbackModelProvider, FallbackTarget, ModelError, ModelEvent, ModelProvider, ModelRequest,
+        ModelResult, ModelStream, ToolCall,
     };
     use r_runtime_protocol::{PythonToolSpec, SandboxPolicy};
     use r_runtime_tools::{ToolError, ToolExecutor, ToolRegistry, ToolScheduler};
@@ -241,20 +572,21 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     struct QueueProvider {
-        turns: Mutex<VecDeque<Vec<ModelEvent>>>,
+        turns: Mutex<VecDeque<ModelResult<Vec<ModelEvent>>>>,
         requests: Mutex<Vec<ModelRequest>>,
     }
 
     #[async_trait]
     impl ModelProvider for QueueProvider {
         async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             self.requests.lock().unwrap().push(request);
             let events = self
                 .turns
                 .lock()
                 .unwrap()
                 .pop_front()
-                .ok_or_else(|| ModelError::Protocol("no fake response".into()))?;
+                .ok_or_else(|| ModelError::Protocol("no fake response".into()))??;
             Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
         }
     }
@@ -269,36 +601,13 @@ mod tests {
             call: ToolCall,
             _cancellation: CancellationToken,
         ) -> Result<Value, ToolError> {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             Ok(json!({"text": format!("content at {}", call.name)}))
         }
     }
 
-    #[tokio::test]
-    async fn rust_owned_loop_runs_tool_and_resumes_model() {
-        let provider = Arc::new(QueueProvider {
-            turns: Mutex::new(VecDeque::from([
-                vec![
-                    ModelEvent::ToolCall(ToolCall {
-                        id: "call_1".into(),
-                        name: "read_text".into(),
-                        arguments: r#"{"path":"a.txt"}"#.into(),
-                    }),
-                    ModelEvent::Completed {
-                        finish_reason: Some("tool_calls".into()),
-                        usage: None,
-                    },
-                ],
-                vec![
-                    ModelEvent::TextDelta("summary".into()),
-                    ModelEvent::Completed {
-                        finish_reason: Some("stop".into()),
-                        usage: None,
-                    },
-                ],
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
-        let registry = ToolRegistry::new(vec![PythonToolSpec {
+    fn registry(timeout_ms: u64) -> ToolRegistry {
+        ToolRegistry::new(vec![PythonToolSpec {
             name: "read_text".into(),
             import_path: "fixture.tools:read_text".into(),
             import_roots: vec!["/tmp".into()],
@@ -309,23 +618,788 @@ mod tests {
                 "required": ["path"],
                 "additionalProperties": false
             }),
-            sandbox: SandboxPolicy::default(),
+            sandbox: SandboxPolicy {
+                timeout_ms,
+                ..SandboxPolicy::default()
+            },
             parallel_safe: false,
         }])
-        .unwrap();
-        let scheduler = ToolScheduler::new(registry, Arc::new(TestExecutor), 2).unwrap();
-        let runtime = AgentRuntime::new(provider.clone(), scheduler, RuntimeConfig::default());
-        let (sender, mut receiver) = mpsc::channel(16);
+        .unwrap()
+    }
+
+    fn scheduler_with(timeout_ms: u64) -> ToolScheduler<TestExecutor> {
+        ToolScheduler::new(registry(timeout_ms), Arc::new(TestExecutor), 2).unwrap()
+    }
+
+    fn queue_provider(
+        turns: impl IntoIterator<Item = ModelResult<Vec<ModelEvent>>>,
+    ) -> Arc<QueueProvider> {
+        Arc::new(QueueProvider {
+            turns: Mutex::new(turns.into_iter().collect()),
+            requests: Mutex::default(),
+        })
+    }
+
+    struct CancellingExecutor {
+        cancellation: CancellationToken,
+        started: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for CancellingExecutor {
+        async fn execute(
+            &self,
+            _tool: PythonToolSpec,
+            call: ToolCall,
+            _cancellation: CancellationToken,
+        ) -> Result<Value, ToolError> {
+            self.started.lock().unwrap().push(call.id.clone());
+            if call.id == "first" {
+                self.cancellation.cancel();
+                return Ok(json!("first result"));
+            }
+            Ok(json!("second result"))
+        }
+    }
+
+    fn scheduler() -> ToolScheduler<TestExecutor> {
+        scheduler_with(SandboxPolicy::default().timeout_ms)
+    }
+
+    fn completed() -> ModelEvent {
+        ModelEvent::Completed {
+            finish_reason: None,
+            usage: Some(r_runtime_model::TokenUsage {
+                prompt_tokens: 11,
+                completion_tokens: 7,
+                total_tokens: 18,
+            }),
+        }
+    }
+
+    fn tool_turn(ids: &[&str]) -> Vec<ModelEvent> {
+        let mut events = ids
+            .iter()
+            .map(|id| {
+                ModelEvent::ToolCall(ToolCall {
+                    id: (*id).into(),
+                    name: "read_text".into(),
+                    arguments: r#"{"path":"a.txt"}"#.into(),
+                })
+            })
+            .collect::<Vec<_>>();
+        events.push(completed());
+        events
+    }
+
+    async fn run_queue(
+        config: RuntimeConfig,
+        turns: impl IntoIterator<Item = ModelResult<Vec<ModelEvent>>>,
+    ) -> (RunResult, Vec<ModelRequest>, Vec<RuntimeEvent>) {
+        let provider = Arc::new(QueueProvider {
+            turns: Mutex::new(turns.into_iter().collect()),
+            requests: Mutex::default(),
+        });
+        let runtime = AgentRuntime::new(provider.clone(), scheduler(), config);
+        let (sender, mut receiver) = mpsc::channel(64);
         let result = runtime
             .run("read a.txt".into(), CancellationToken::new(), sender)
             .await
             .unwrap();
-        let events = std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>();
+        let events = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        let requests = std::mem::take(&mut *provider.requests.lock().unwrap());
+        (result, requests, events)
+    }
 
+    #[tokio::test]
+    async fn system_prompt_precedes_the_user_message_when_configured() {
+        for system_prompt in [None, Some("Be concise".to_owned())] {
+            let mut expected = Vec::new();
+            if system_prompt.is_some() {
+                expected.push(Message::system("Be concise"));
+            }
+            expected.push(Message::user("read a.txt"));
+            let config = RuntimeConfig {
+                system_prompt,
+                ..RuntimeConfig::default()
+            };
+            let (_, requests, _) = run_queue(config, [Ok(vec![completed()])]).await;
+            assert_eq!(requests[0].messages, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn trims_oldest_turn_at_estimated_input_limit() {
+        let config = RuntimeConfig {
+            system_prompt: Some("Be concise".into()),
+            max_context_tokens: 256,
+            ..RuntimeConfig::default()
+        };
+        let mut first = tool_turn(&["old"]);
+        first.insert(0, ModelEvent::TextDelta("x".repeat(1024)));
+        let (result, requests, _) = run_queue(
+            config,
+            [
+                Ok(first),
+                Ok(tool_turn(&["a", "b"])),
+                Ok(tool_turn(&["c"])),
+                Ok(vec![completed()]),
+            ],
+        )
+        .await;
+        assert_eq!(result.text.len(), 1024);
+        let messages = &requests[2].messages;
+        assert_eq!(messages.len(), 5);
+        assert_eq!(
+            messages[..2],
+            [Message::system("Be concise"), Message::user("read a.txt")]
+        );
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            assert_eq!(messages[2].tool_calls[i].id, *id);
+            assert_eq!(messages[3 + i].tool_call_id.as_deref(), Some(*id));
+        }
+        assert_eq!(&requests[3].messages[..5], messages);
+        assert_eq!(requests[3].messages.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn retries_context_error_with_only_the_latest_exchange() {
+        let config = RuntimeConfig {
+            max_turns: 3,
+            ..RuntimeConfig::default()
+        };
+        let (result, requests, _) = run_queue(
+            config,
+            [
+                Ok(tool_turn(&["old"])),
+                Ok(tool_turn(&["new"])),
+                Err(ModelError::Http {
+                    status: 400,
+                    message: "context_length_exceeded".into(),
+                }),
+                Ok(vec![completed()]),
+            ],
+        )
+        .await;
+        assert_eq!((result.turns, result.tool_calls), (3, 2));
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2].messages.len(), 5);
+        assert_eq!(requests[3].messages[0], Message::user("read a.txt"));
+        assert_eq!(requests[3].messages[1..], requests[2].messages[3..]);
+    }
+
+    #[tokio::test]
+    async fn stream_errors_retry_once_only_before_output_and_only_for_context() {
+        use r_runtime_model::MockModelProvider;
+        let context = Err(ModelError::Protocol("maximum context length".into()));
+        for (events, attempts) in [
+            (vec![context.clone()], 2),
+            (
+                vec![Ok(ModelEvent::TextDelta("partial".into())), context],
+                1,
+            ),
+            (vec![Err(ModelError::Transport("offline".into()))], 3),
+        ] {
+            let provider = Arc::new(MockModelProvider::with_results(events));
+            let runtime =
+                AgentRuntime::new(provider.clone(), scheduler(), RuntimeConfig::default());
+            let (sender, _receiver) = mpsc::channel(8);
+            let result = runtime
+                .run("hello".into(), CancellationToken::new(), sender)
+                .await;
+            assert!(matches!(result, Err(RuntimeError::Model(_))));
+            assert_eq!(provider.requests().len(), attempts);
+        }
+    }
+
+    #[tokio::test]
+    async fn retryable_model_error_retries_then_succeeds() {
+        let config = RuntimeConfig {
+            retry_backoff_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let (result, requests, events) = run_queue(
+            config,
+            [
+                Err(ModelError::Http {
+                    status: 429,
+                    message: "rate limited".into(),
+                }),
+                Ok(vec![ModelEvent::TextDelta("recovered".into()), completed()]),
+            ],
+        )
+        .await;
+        assert_eq!(result.text, "recovered");
+        assert_eq!(requests.len(), 2);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::ModelRetrying {
+                turn: 1,
+                attempt: 1,
+                max_attempts: 3,
+                reason,
+            } if reason == "HTTP 429"
+        )));
+    }
+
+    #[tokio::test]
+    async fn non_retryable_model_error_fails_without_retrying() {
+        let provider = Arc::new(QueueProvider {
+            turns: Mutex::new(VecDeque::from([Err(ModelError::Http {
+                status: 401,
+                message: "unauthorized".into(),
+            })])),
+            requests: Mutex::default(),
+        });
+        let runtime = AgentRuntime::new(provider.clone(), scheduler(), RuntimeConfig::default());
+        let (sender, mut receiver) = mpsc::channel(64);
+        let result = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await;
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Model(ModelError::Http { status: 401, .. }))
+        ));
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RuntimeEvent::ModelRetrying { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn model_retries_stop_at_max_model_retries() {
+        let config = RuntimeConfig {
+            max_model_retries: 1,
+            retry_backoff_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let provider = Arc::new(QueueProvider {
+            turns: Mutex::new(VecDeque::from([
+                Err(ModelError::Http {
+                    status: 500,
+                    message: "server error".into(),
+                }),
+                Err(ModelError::Http {
+                    status: 503,
+                    message: "unavailable".into(),
+                }),
+            ])),
+            requests: Mutex::default(),
+        });
+        let runtime = AgentRuntime::new(provider.clone(), scheduler(), config);
+        let (sender, mut receiver) = mpsc::channel(64);
+        let result = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await;
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Model(ModelError::Http { status: 503, .. }))
+        ));
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        let retries = events
+            .iter()
+            .filter(|event| matches!(event, RuntimeEvent::ModelRetrying { .. }))
+            .count();
+        assert_eq!(retries, 1);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::ModelRetrying {
+                attempt: 1,
+                max_attempts: 2,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn tool_timeout_is_reported_to_model_and_run_continues() {
+        let provider = Arc::new(QueueProvider {
+            turns: Mutex::new(VecDeque::from([
+                Ok(tool_turn(&["slow"])),
+                Ok(vec![ModelEvent::TextDelta("recovered".into()), completed()]),
+            ])),
+            requests: Mutex::default(),
+        });
+        let runtime = AgentRuntime::new(
+            provider.clone(),
+            scheduler_with(5),
+            RuntimeConfig::default(),
+        );
+        let (sender, mut receiver) = mpsc::channel(64);
+        let result = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await
+            .unwrap();
+        assert_eq!(result.text, "recovered");
+        assert_eq!(result.tool_calls, 1);
+        let requests = std::mem::take(&mut *provider.requests.lock().unwrap());
+        assert_eq!(requests.len(), 2);
+        let tool_message = requests[1].messages.last().unwrap();
+        assert_eq!(tool_message.tool_call_id.as_deref(), Some("slow"));
+        let content: Value =
+            serde_json::from_str(tool_message.content.as_deref().unwrap()).unwrap();
+        assert_eq!(content["error"]["type"], "tool_timeout");
+        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RuntimeEvent::ToolFinished { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_failover_emits_event_and_uses_next_model() {
+        let primary = Arc::new(QueueProvider {
+            turns: Mutex::new(VecDeque::from([Err(ModelError::Http {
+                status: 429,
+                message: "rate limited".into(),
+            })])),
+            requests: Mutex::default(),
+        });
+        let backup = Arc::new(QueueProvider {
+            turns: Mutex::new(VecDeque::from([Ok(vec![
+                ModelEvent::TextDelta("from backup".into()),
+                completed(),
+            ])])),
+            requests: Mutex::default(),
+        });
+        let provider = Arc::new(
+            FallbackModelProvider::new(vec![
+                FallbackTarget {
+                    name: "primary".into(),
+                    model: "model-a".into(),
+                    provider: primary.clone() as Arc<dyn ModelProvider>,
+                },
+                FallbackTarget {
+                    name: "backup".into(),
+                    model: "model-b".into(),
+                    provider: backup.clone() as Arc<dyn ModelProvider>,
+                },
+            ])
+            .unwrap(),
+        );
+        let runtime = AgentRuntime::new(provider, scheduler(), RuntimeConfig::default());
+        let (sender, mut receiver) = mpsc::channel(64);
+        let result = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await
+            .unwrap();
+        assert_eq!(result.text, "from backup");
+        assert_eq!(primary.requests.lock().unwrap().len(), 1);
+        assert_eq!(backup.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            backup.requests.lock().unwrap()[0].model.as_deref(),
+            Some("model-b")
+        );
+        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::ProviderFailedOver {
+                turn: 1,
+                from_provider,
+                to_provider,
+                reason,
+            } if from_provider == "primary" && to_provider == "backup" && reason == "HTTP 429"
+        )));
+    }
+
+    async fn resume_with(
+        config: RuntimeConfig,
+        checkpoint: RunCheckpoint,
+        provider: Arc<QueueProvider>,
+    ) -> (Result<RunResult, RuntimeError>, Vec<RuntimeEvent>) {
+        let runtime = AgentRuntime::new(provider.clone(), scheduler(), config);
+        let (sender, mut receiver) = mpsc::channel(64);
+        let result = runtime
+            .resume(checkpoint, CancellationToken::new(), sender)
+            .await;
+        let events = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        (result, events)
+    }
+
+    async fn assert_invalid_checkpoint(checkpoint: RunCheckpoint, message: &str) {
+        let provider = queue_provider([]);
+        let (error, _) = resume_with(RuntimeConfig::default(), checkpoint, provider.clone()).await;
+        let error = error.err().unwrap();
+        let RuntimeError::Model(ModelError::Protocol(reason)) = &error else {
+            panic!("expected protocol error, got {error}");
+        };
+        assert!(
+            reason.contains(message),
+            "expected {message:?} in {reason:?}"
+        );
+        assert!(provider.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn turn_limit_checkpoint_resumes_and_accumulates_text() {
+        let provider = queue_provider([Ok(vec![
+            ModelEvent::TextDelta("step one".into()),
+            ModelEvent::ToolCall(ToolCall {
+                id: "call_1".into(),
+                name: "read_text".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            }),
+            completed(),
+        ])]);
+        let runtime = AgentRuntime::new(
+            provider.clone(),
+            scheduler(),
+            RuntimeConfig {
+                max_turns: 1,
+                ..RuntimeConfig::default()
+            },
+        );
+        let (sender, mut receiver) = mpsc::channel(64);
+        let error = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, RuntimeError::TurnLimit(1, _)));
+        let checkpoint = error.checkpoint().expect("turn limit checkpoint").clone();
+        assert_eq!(checkpoint.turns, 1);
+        assert_eq!(checkpoint.tool_calls, 1);
+        assert_eq!(checkpoint.text, "step one");
+        assert_eq!(checkpoint.messages.len(), 3);
+        assert_eq!(checkpoint.messages[0], Message::user("read a.txt"));
+        assert_eq!(checkpoint.messages[1].role, Role::Assistant);
+        assert_eq!(checkpoint.messages[1].content.as_deref(), Some("step one"));
+        assert_eq!(checkpoint.messages[1].tool_calls[0].id, "call_1");
+        assert_eq!(
+            checkpoint.messages[2].tool_call_id.as_deref(),
+            Some("call_1")
+        );
+        assert!(
+            checkpoint.messages[2]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("content at read_text")
+        );
+        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RuntimeEvent::RunFailed { .. }))
+        );
+
+        let json = serde_json::to_string(&checkpoint).unwrap();
+        let restored: RunCheckpoint = serde_json::from_str(&json).unwrap();
+        let resumed_provider = queue_provider([Ok(vec![
+            ModelEvent::TextDelta("second".into()),
+            completed(),
+        ])]);
+        let (result, _) = resume_with(
+            RuntimeConfig {
+                max_turns: 2,
+                ..RuntimeConfig::default()
+            },
+            restored,
+            resumed_provider.clone(),
+        )
+        .await;
+        let result = result.unwrap();
+        assert_eq!(result.text, "step onesecond");
+        assert_eq!(result.turns, 2);
+        assert_eq!(result.tool_calls, 1);
+        let requests = resumed_provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].messages, checkpoint.messages);
+    }
+
+    #[tokio::test]
+    async fn tool_call_limit_checkpoint_runs_pending_batch_on_resume() {
+        let provider = queue_provider([Ok(tool_turn(&["a", "b"]))]);
+        let runtime = AgentRuntime::new(
+            provider.clone(),
+            scheduler(),
+            RuntimeConfig {
+                max_turns: 3,
+                max_tool_calls: 1,
+                ..RuntimeConfig::default()
+            },
+        );
+        let (sender, _receiver) = mpsc::channel(64);
+        let error = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, RuntimeError::ToolCallLimit(1, _)));
+        let checkpoint = error.checkpoint().unwrap().clone();
+        assert_eq!(checkpoint.turns, 1);
+        assert_eq!(checkpoint.tool_calls, 0);
+        assert_eq!(checkpoint.messages.len(), 2);
+        assert_eq!(checkpoint.messages[1].tool_calls.len(), 2);
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+
+        let resumed_provider =
+            queue_provider([Ok(vec![ModelEvent::TextDelta("done".into()), completed()])]);
+        let (result, _) = resume_with(
+            RuntimeConfig {
+                max_turns: 3,
+                max_tool_calls: 4,
+                ..RuntimeConfig::default()
+            },
+            checkpoint,
+            resumed_provider.clone(),
+        )
+        .await;
+        let result = result.unwrap();
+        assert_eq!(result.text, "done");
+        assert_eq!(result.turns, 2);
+        assert_eq!(result.tool_calls, 2);
+        let requests = resumed_provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let messages = &requests[0].messages;
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("b"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_mid_tool_batch_preserves_checkpoint_and_skips_queued_call() {
+        let cancellation = CancellationToken::new();
+        let executor = Arc::new(CancellingExecutor {
+            cancellation: cancellation.clone(),
+            started: Mutex::default(),
+        });
+        let scheduler = ToolScheduler::new(
+            registry(SandboxPolicy::default().timeout_ms),
+            executor.clone(),
+            2,
+        )
+        .unwrap();
+        let provider = queue_provider([Ok(tool_turn(&["first", "second"]))]);
+        let runtime = AgentRuntime::new(provider.clone(), scheduler, RuntimeConfig::default());
+        let (sender, _receiver) = mpsc::channel(64);
+        let error = runtime
+            .run("read a.txt".into(), cancellation, sender)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, RuntimeError::Cancelled(_)));
+        let checkpoint = error.checkpoint().unwrap().clone();
+        assert_eq!(executor.started.lock().unwrap().as_slice(), ["first"]);
+        assert_eq!(checkpoint.turns, 1);
+        assert_eq!(checkpoint.tool_calls, 2);
+        assert_eq!(checkpoint.messages.len(), 4);
+        assert_eq!(
+            checkpoint.messages[2].tool_call_id.as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            checkpoint.messages[2].content.as_deref(),
+            Some(r#""first result""#)
+        );
+        assert_eq!(
+            checkpoint.messages[3].tool_call_id.as_deref(),
+            Some("second")
+        );
+        let second = checkpoint.messages[3].content.as_deref().unwrap();
+        assert!(
+            second.contains("tool_error") && second.contains("cancelled"),
+            "{second}"
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+
+        let resumed_provider = queue_provider([Ok(vec![
+            ModelEvent::TextDelta("resumed".into()),
+            completed(),
+        ])]);
+        let (result, _) = resume_with(RuntimeConfig::default(), checkpoint, resumed_provider).await;
+        let result = result.unwrap();
+        assert_eq!(result.text, "resumed");
+        assert_eq!(result.turns, 2);
+        assert_eq!(result.tool_calls, 2);
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_malformed_or_tampered_checkpoints() {
+        let call = ToolCall {
+            id: "a".into(),
+            name: "read_text".into(),
+            arguments: r#"{"path":"a.txt"}"#.into(),
+        };
+        let assistant = Message::assistant_tool_calls(vec![call.clone()]);
+        let valid_messages = vec![
+            Message::user("hi"),
+            assistant.clone(),
+            Message::tool_result("a", "{}"),
+        ];
+        let mut with_content = assistant.clone();
+        with_content.content = Some("hello".into());
+        let cases = vec![
+            (
+                RunCheckpoint {
+                    messages: vec![Message::user("hi"), Message::user("again")],
+                    turns: 0,
+                    tool_calls: 0,
+                    text: String::new(),
+                },
+                "invalid run checkpoint",
+            ),
+            (
+                RunCheckpoint {
+                    messages: vec![assistant.clone(), Message::tool_result("a", "{}")],
+                    turns: 1,
+                    tool_calls: 1,
+                    text: String::new(),
+                },
+                "invalid run checkpoint",
+            ),
+            (
+                RunCheckpoint {
+                    messages: vec![
+                        Message::user("hi"),
+                        assistant.clone(),
+                        Message::tool_result("b", "{}"),
+                    ],
+                    turns: 1,
+                    tool_calls: 1,
+                    text: String::new(),
+                },
+                "invalid run checkpoint",
+            ),
+            (
+                RunCheckpoint {
+                    messages: vec![
+                        Message::user("hi"),
+                        Message::assistant_tool_calls(vec![
+                            call.clone(),
+                            ToolCall {
+                                id: "b".into(),
+                                ..call.clone()
+                            },
+                        ]),
+                        Message::tool_result("a", "{}"),
+                    ],
+                    turns: 1,
+                    tool_calls: 1,
+                    text: String::new(),
+                },
+                "invalid run checkpoint",
+            ),
+            (
+                RunCheckpoint {
+                    messages: valid_messages.clone(),
+                    turns: 2,
+                    tool_calls: 1,
+                    text: String::new(),
+                },
+                "invalid run checkpoint",
+            ),
+            (
+                RunCheckpoint {
+                    messages: valid_messages.clone(),
+                    turns: 0,
+                    tool_calls: 1,
+                    text: String::new(),
+                },
+                "invalid run checkpoint",
+            ),
+            (
+                RunCheckpoint {
+                    messages: valid_messages.clone(),
+                    turns: 1,
+                    tool_calls: 2,
+                    text: String::new(),
+                },
+                "invalid run checkpoint",
+            ),
+            (
+                RunCheckpoint {
+                    messages: vec![
+                        Message::user("hi"),
+                        with_content,
+                        Message::tool_result("a", "{}"),
+                    ],
+                    turns: 1,
+                    tool_calls: 1,
+                    text: "wrong".into(),
+                },
+                "invalid run checkpoint",
+            ),
+            (
+                RunCheckpoint {
+                    messages: vec![Message::user("x".repeat(1024 * 1024 + 1))],
+                    turns: 0,
+                    tool_calls: 0,
+                    text: String::new(),
+                },
+                "input exceeds 1 MiB",
+            ),
+            (
+                RunCheckpoint {
+                    messages: vec![
+                        Message::user("hi"),
+                        assistant,
+                        Message::tool_result("a", "x".repeat(16 * 1024 * 1024 + 1)),
+                    ],
+                    turns: 1,
+                    tool_calls: 1,
+                    text: String::new(),
+                },
+                "run context exceeds 16 MiB",
+            ),
+        ];
+        for (checkpoint, message) in cases {
+            assert_invalid_checkpoint(checkpoint, message).await;
+        }
+        assert!(
+            serde_json::from_str::<RunCheckpoint>(
+                r#"{"messages":[],"turns":0,"tool_calls":0,"text":"","extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<RunCheckpoint>(r#"{"messages":[]}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn non_budget_errors_do_not_carry_checkpoints() {
+        let provider = queue_provider([Ok(vec![ModelEvent::TextDelta("partial".into())])]);
+        let runtime = AgentRuntime::new(provider, scheduler(), RuntimeConfig::default());
+        let (sender, _receiver) = mpsc::channel(64);
+        let error = runtime
+            .run("hello".into(), CancellationToken::new(), sender)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, RuntimeError::IncompleteModelStream));
+        assert!(error.checkpoint().is_none());
+
+        let provider = queue_provider([]);
+        let runtime = AgentRuntime::new(provider, scheduler(), RuntimeConfig::default());
+        let (sender, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let error = runtime
+            .run("hello".into(), CancellationToken::new(), sender)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, RuntimeError::EventStreamClosed));
+        assert!(error.checkpoint().is_none());
+    }
+
+    #[tokio::test]
+    async fn rust_owned_loop_runs_tool_and_resumes_model() {
+        let (result, requests, events) = run_queue(
+            RuntimeConfig::default(),
+            [
+                Ok(tool_turn(&["call_1"])),
+                Ok(vec![ModelEvent::TextDelta("summary".into()), completed()]),
+            ],
+        )
+        .await;
         assert_eq!(result.text, "summary");
         assert_eq!(result.turns, 2);
         assert_eq!(result.tool_calls, 1);
-        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert_eq!(requests.len(), 2);
         assert!(events.iter().any(|event| matches!(
             event,
             RuntimeEvent::ToolStarted { tool_call_id, .. } if tool_call_id == "call_1"
@@ -334,5 +1408,25 @@ mod tests {
             events.last(),
             Some(RuntimeEvent::RunCompleted { .. })
         ));
+        let finished_turns = events
+            .iter()
+            .filter_map(|event| match event {
+                RuntimeEvent::ModelFinished {
+                    duration_ms, usage, ..
+                } => Some((*duration_ms, usage)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(finished_turns.len(), 2);
+        assert!(finished_turns.iter().all(|(duration, _)| *duration > 0));
+        assert_eq!(finished_turns[1].1.as_ref().unwrap().total_tokens, 18);
+        let finished_tool = events
+            .iter()
+            .find_map(|event| match event {
+                RuntimeEvent::ToolFinished { duration_ms, .. } => Some(*duration_ms),
+                _ => None,
+            })
+            .unwrap();
+        assert!(finished_tool >= 10);
     }
 }
