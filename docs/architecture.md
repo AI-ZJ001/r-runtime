@@ -36,6 +36,46 @@ checks require bubblewrap and [kernel support](security.md).
    to 1 MiB. Prompts, accumulated answer text and retained tool results
    share a 16 MiB safety limit.
 
+## Tool sources
+
+| Registration | Execution boundary | Typical use |
+| --- | --- | --- |
+| `@tool`, `PythonTool` | Fresh Linux sandbox per call, import by module path | Isolated file or computation tools |
+| `McpServer` | Trusted unsandboxed stdio child or remote HTTP server | Discovery and invocation of existing server tools |
+| `HostTool(fn, trusted=True)` | Explicitly trusted unsandboxed callback in the host Python process | Closures, bound methods or existing async services |
+
+The Rust scheduler takes one catalog snapshot per model turn. Names must
+be unique across sources. Argument validation, scheduling and result order
+apply to the whole batch. Registration selects the execution boundary.
+Sandbox errors never cause a fallback to a host callback.
+
+### Host callbacks
+
+Pass `HostTool` alongside `PythonTool` in `Runtime(tools=[...])`. The host
+bridge keeps the callable in memory. Only name, description and input
+schema enter the model's tool definition. Resume with the appropriate
+callbacks registered again. A checkpoint contains no callable or closure state.
+
+PyO3 binds each host source to the calling asyncio loop and context for
+`run`, `resume` or `stream`, including parallel scheduler tasks. Async
+callbacks run on that loop. Synchronous functions use `asyncio.to_thread`
+with the caller's context variables. The bridge awaits awaitable results.
+Rust releases the GIL while waiting. By default calls are serial within a
+batch. Set `parallel_safe=True` only for concurrency-safe callbacks.
+
+`timeout_ms` defaults to 30000 (range 1–600000). `output_limit_bytes`
+defaults to 4 MiB (range 1 byte–16 MiB) and counts the compact UTF-8 JSON
+value, including string quotes. The overall conversation limit still applies.
+Invalid or oversized results and callback exceptions produce a redacted
+`tool_error`. Scheduler deadlines produce `tool_timeout` and callback
+cancellation produces `tool_cancelled`.
+
+When the scheduler drops a pending call, the bridge asks the loop to
+cancel the task. Running threads and cancellation-resistant coroutines
+continue to occupy a host concurrency slot until they exit. Slots are shared
+across runs of a runtime and bounded by `max_concurrency`. A new call can
+time out waiting for a slot. See [host tool security](security.md#host-tools).
+
 ## MCP tool discovery
 
 `Runtime(mcp_servers=[...])` mounts one Rust tool source per trusted
@@ -119,7 +159,7 @@ diagnostics and `code` to distinguish outcomes.
 | --- | --- |
 | `worker_failed_to_start` | Check bubblewrap, namespace permissions, the Python interpreter and shared libraries. A crash before replying can look like a launch failure. |
 | `tool_error` | Check the schema, import roots, dependencies and tool implementation. |
-| `tool_timeout` | Reduce the requested work or review `SandboxPolicy.timeout_ms`. |
+| `tool_timeout` | Reduce the requested work or review the source's timeout setting. |
 | `tool_cancelled` | Check whether the run was cancelled before retrying side effects. |
 
 Call `await runtime.check_sandbox()` to preflight bubblewrap and namespaces.
@@ -205,7 +245,7 @@ The frozen public surface is `r_runtime.__all__`.
 | --- | --- |
 | Running | `Runtime`, `RunResult`, `RuntimeEvent` |
 | Adapters | `ModelAdapter`, `ModelRequest`, `ModelEvent` |
-| Tools | `tool`, `PythonTool`, `SandboxPolicy`, `McpServer` |
+| Tools | `tool`, `PythonTool`, `SandboxPolicy`, `McpServer`, `HostTool` |
 | Errors | `RRuntimeError`, `ModelError`, `SandboxError`, `ToolError`, `ToolRegistrationError` |
 
 The error classes are exported. Validation and native failures can also raise
@@ -227,3 +267,9 @@ Compatibility review (D2, P2.3) adds `McpServer` and optional keyword-only
 `Runtime` arguments `mcp_servers`, `allow_mcp_servers` and `deny_mcp_servers`.
 All existing imports, constructor calls, events and error categories remain
 supported. No version bump, migration or deprecation is required.
+
+Compatibility review (D2/D8, P3.1–P3.2) adds `HostTool` to the exports and
+accepted `tools` entries. Existing imports, constructors, events and errors
+remain supported without a version bump, migration or deprecation. To opt in
+for a reviewed callback, wrap the original callable with `trusted=True`.
+Leave isolated functions registered with `@tool` or `PythonTool`.

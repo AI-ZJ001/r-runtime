@@ -1,11 +1,22 @@
 # r-runtime
 
-Rust-owned Agent Runtime with a Python API. The first prototype runs its Agent Loop and model provider in Rust, and executes Python tools in a Linux OS sandbox.
+Write tools in Python. Rust runs the agent loop, calls the model and schedules tools.
+Use the Linux sandbox for importable Python functions.
 
 See [architecture and public API](docs/architecture.md), [sandbox guarantees](docs/security.md)
 and [latency measurement](docs/performance.md). Install a compatible wheel with
 `python -m pip install ./path/to/package.whl`. Install Linux bubblewrap
-separately to run sandboxed tools. Model-only and MCP-only runs work without it.
+separately to run sandboxed tools. Runs using only the model, MCP or HostTool work without it.
+
+| Choose | Where the call runs | When to use it |
+| --- | --- | --- |
+| `@tool` or `PythonTool` | Fresh Linux sandbox with bubblewrap, seccomp and resource limits | Importable Python functions with narrow file and network grants |
+| `McpServer` | Trusted unsandboxed local process or remote service | An existing server whose tools you want to mount |
+| `HostTool(fn, trusted=True)` | Unsandboxed in your host Python process | A trusted closure, bound method or async callback that needs live application state |
+
+Existing registrations require no changes. A sandbox import or startup failure
+never falls back to the host. Keep sandboxed functions importable and fix their
+roots or environment if needed.
 
 ## Define a Python tool
 
@@ -39,6 +50,37 @@ functions outside `__main__`. For a local package, set `import_roots` to a
 tuple containing the absolute directory **above** the package if it is
 outside the worker's Python installation. Import only trusted modules.
 Registration and annotation resolution run on the host.
+
+## Call a trusted host function
+
+**HostTool runs with your full Python process permissions.** It can read host
+credentials. Review the function and its dependencies before opting in.
+For example, this closure can consult an in-memory application lookup table.
+
+```python
+import asyncio
+from r_runtime import HostTool, Runtime
+
+def make_lookup(labels):
+    def lookup(code: str) -> str:
+        """Look up a public product label by code."""
+        return labels.get(code, "unknown")
+    return HostTool(lookup, trusted=True, timeout_ms=2000, output_limit_bytes=1024)
+
+runtime = Runtime(tools=[make_lookup({"A1": "Desk lamp"})])
+print(asyncio.run(runtime.run("Use lookup to find the label for A1.")).text)
+```
+
+Wrap the original callable, leaving off `@tool` for this registration.
+Only the literal `trusted=True` enables host execution. Inference uses the
+function name, first docstring line and the same parameter annotations as
+`@tool`. Override `name=`, `description=` or `input_schema=` when needed.
+Give lambdas a name and supply an object schema for unannotated callbacks.
+Callbacks receive keyword arguments and return JSON-compatible values.
+
+Async callbacks run on your asyncio loop. Keep them nonblocking. Synchronous
+callbacks run in threads. A timeout stops waiting and cannot kill a running
+thread or undo side effects. See [host tool security](docs/security.md#host-tools).
 
 ## Mount MCP tools
 
@@ -103,7 +145,7 @@ provider setting to use your own client.
 
 ## Example
 
-Python tool source must be importable from an explicitly allowed source directory. Sandbox roots must be absolute paths.
+Sandboxed Python tool source must be importable from an explicitly allowed source directory. Sandbox roots must be absolute paths.
 
 ```python
 from pathlib import Path
@@ -172,9 +214,9 @@ optional in the schema. Give such parameters a Python default (for example,
 
 The worker's current directory is the first writable root, or the first read-only root when no writable root is configured. In the example that is the `workspace` directory, so `path="report.txt"` resolves inside that root.
 
-`runtime.stream(prompt)` yields `RuntimeEvent` objects. Python callables must be top-level importable functions. The worker can read system libraries, whole Python prefixes, tool source and declared data roots. Use `write_roots` for persistent outputs.
+`runtime.stream(prompt)` yields `RuntimeEvent` objects. The worker can read system libraries, whole Python prefixes, tool source and declared data roots. Use `write_roots` for persistent outputs.
 
-Each tool defaults to `network="deny"`. To grant one tool network access,
+Each sandboxed tool defaults to `network="deny"`. To grant one tool network access,
 pass `sandbox=SandboxPolicy(network="allow")` to that `PythonTool`. This shares
 the runtime's network namespace, including loopback and internal services.
 There is no destination filter. Only grant access to tools you trust with
@@ -182,7 +224,7 @@ the data they can read. See [network permissions](docs/security.md#network-permi
 
 ## Concurrent tool calls
 
-`PythonTool` defaults to `parallel_safe=False`. The example opts in because
+`PythonTool` and `HostTool` default to `parallel_safe=False`. The example opts in because
 it assumes the input files stay unchanged during the batch. Set
 `parallel_safe=True` only when calls can safely overlap, including repeated
 calls to the same tool. Keep tools serial if they share output files, read

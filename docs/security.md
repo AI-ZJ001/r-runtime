@@ -7,6 +7,41 @@ run inside the sandbox. A model can request a registered tool with any
 schema-valid arguments. Keep grants small and validate business rules inside
 the tool. Anything a tool can read may reach the model in its result.
 
+| Registration | Trust and isolation | Use for |
+| --- | --- | --- |
+| `@tool`, `PythonTool` | Each invocation runs in a fresh Linux sandbox. Imports and annotation inference performed by your app run on the host. | Importable tools that need restricted file or network access |
+| `McpServer` | Trusted server outside the sandbox with local account or remote service permissions | Existing services you have reviewed and filtered |
+| `HostTool(fn, trusted=True)` | Explicitly trusted, unsandboxed code in the host Python process | Closures and existing framework callbacks that need host state |
+
+Existing sandbox registrations keep their isolation. Failed imports, missing
+bubblewrap and policy failures never switch a tool to host execution. To
+preserve isolation, move local logic into an importable module and pass data
+as arguments. Only wrap the original function in `HostTool` after reviewing
+the additional access it receives.
+
+## Host tools
+
+**A host callback can read credentials, modify application state, use the
+network and access anything the host user can access.** No `SandboxPolicy`,
+worker limits or environment filtering apply. Require a trusted implementation
+and dependencies, including any code run during annotation resolution. Keep
+credentials out of docstrings, schemas and return values. Validate authorization
+inside the callback for every model-supplied argument. Avoid exposing generic
+file, network or command execution through a host callback.
+
+Only literal `trusted=True` opts in. Exceptions produce redacted errors for
+events and the model. Successful results and any logging or printing by the
+callback are outside this protection. The output limit bounds the JSON result
+passed back to Rust. It cannot limit memory allocated by the callback.
+
+Timeout and cancellation stop the runtime's wait and request asyncio
+cancellation. A running thread cannot be forcibly stopped. An async callback
+can delay or suppress cancellation. Such work can overlap later calls even
+when scheduled serially, and side effects persist. Use timeouts in the
+underlying client, support cooperative cancellation and protect shared state
+across runs. Keep async callbacks nonblocking and avoid extensions that hold
+the GIL during long operations. Use the sandbox when you need process isolation.
+
 ## MCP servers
 
 **MCP servers are unsandboxed by default.** Rust runs the client in the
@@ -81,7 +116,7 @@ not automatically available.
 
 ## Limits and failure behavior
 
-Defaults are 30 seconds wall time, 30 seconds CPU time, 1 GiB address space,
+Sandbox defaults are 30 seconds wall time, 30 seconds CPU time, 1 GiB address space,
 256 MiB file size and 128 open files. The worker lowers soft and hard limits
 before importing the tool. Resource limits are per process or file. They do
 not provide aggregate CPU, memory, process-count or disk quotas. A call uses
