@@ -4,7 +4,7 @@
   "source": "claude-code",
   "elements": [
     {
-      "id": "rect-1",
+      "id": "rectangle-1",
       "type": "rectangle",
       "x": 40,
       "y": 130,
@@ -25,19 +25,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1007,
+      "seed": 1018,
       "strokeColor": "#2563eb",
       "strokeStyle": "dashed",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 13091
+      "versionNonce": 13234
     },
     {
-      "id": "rect-2",
+      "id": "rectangle-2",
       "type": "rectangle",
       "x": 40,
-      "y": 480,
+      "y": 475,
       "width": 1420,
       "height": 310,
       "angle": 0,
@@ -55,16 +55,16 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1014,
+      "seed": 1036,
       "strokeColor": "#c2410c",
       "strokeStyle": "dashed",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 13182
+      "versionNonce": 13468
     },
     {
-      "id": "rect-3",
+      "id": "rectangle-3",
       "type": "rectangle",
       "x": 40,
       "y": 810,
@@ -85,16 +85,16 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1021,
+      "seed": 1054,
       "strokeColor": "#059669",
       "strokeStyle": "dashed",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 13273
+      "versionNonce": 13702
     },
     {
-      "id": "text-1",
+      "id": "text-101",
       "type": "text",
       "x": 60,
       "y": 24,
@@ -113,13 +113,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1028,
+      "seed": 2718,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 13364,
+      "versionNonce": 35334,
       "fontSize": 34,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -131,7 +131,7 @@
       "text": "r-runtime Python-first 架构（Linux 首发）"
     },
     {
-      "id": "text-2",
+      "id": "text-102",
       "type": "text",
       "x": 62,
       "y": 76,
@@ -150,13 +150,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1035,
+      "seed": 2736,
       "strokeColor": "#334155",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 13455,
+      "versionNonce": 35568,
       "fontSize": 18,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -168,7 +168,7 @@
       "text": "Python 开发者无缝使用：写 Python 工具与业务；Rust 掌握 loop、调度与沙箱；协议定义边界"
     },
     {
-      "id": "text-3",
+      "id": "text-103",
       "type": "text",
       "x": 60,
       "y": 140,
@@ -187,13 +187,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1042,
+      "seed": 2754,
       "strokeColor": "#1d4ed8",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 13546,
+      "versionNonce": 35802,
       "fontSize": 18,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -205,10 +205,10 @@
       "text": "Python 用户层（宿主进程，不沙箱）"
     },
     {
-      "id": "text-4",
+      "id": "text-104",
       "type": "text",
       "x": 60,
-      "y": 490,
+      "y": 485,
       "width": 223.2,
       "height": 22.5,
       "angle": 0,
@@ -224,13 +224,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1049,
+      "seed": 2772,
       "strokeColor": "#9a3412",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 13637,
+      "versionNonce": 36036,
       "fontSize": 18,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -242,7 +242,7 @@
       "text": "Rust 内核（语言中立 crates）"
     },
     {
-      "id": "text-5",
+      "id": "text-105",
       "type": "text",
       "x": 60,
       "y": 820,
@@ -261,13 +261,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1056,
+      "seed": 2790,
       "strokeColor": "#047857",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 13728,
+      "versionNonce": 36270,
       "fontSize": 18,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -279,7 +279,7 @@
       "text": "工具来源（信任边界按来源区分）"
     },
     {
-      "id": "rect-4",
+      "id": "rectangle-4",
       "type": "rectangle",
       "x": 85,
       "y": 190,
@@ -287,7 +287,12 @@
       "height": 90,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-301",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -300,16 +305,16 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1063,
+      "seed": 1072,
       "strokeColor": "#2563eb",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 13819
+      "versionNonce": 13936
     },
     {
-      "id": "text-5",
+      "id": "text-105",
       "type": "text",
       "x": 100,
       "y": 205,
@@ -328,13 +333,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1070,
+      "seed": 2790,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 13910,
+      "versionNonce": 36270,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -346,7 +351,7 @@
       "text": "Agent / Runtime"
     },
     {
-      "id": "text-6",
+      "id": "text-106",
       "type": "text",
       "x": 100,
       "y": 235,
@@ -365,13 +370,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1077,
+      "seed": 2808,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 14001,
+      "versionNonce": 36504,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -383,7 +388,7 @@
       "text": "run / stream / resume"
     },
     {
-      "id": "rect-5",
+      "id": "rectangle-5",
       "type": "rectangle",
       "x": 385,
       "y": 190,
@@ -391,7 +396,12 @@
       "height": 90,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-302",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -404,16 +414,16 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1084,
+      "seed": 1090,
       "strokeColor": "#2563eb",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 14092
+      "versionNonce": 14170
     },
     {
-      "id": "text-7",
+      "id": "text-107",
       "type": "text",
       "x": 400,
       "y": 205,
@@ -432,13 +442,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1091,
+      "seed": 2826,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 14183,
+      "versionNonce": 36738,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -450,7 +460,7 @@
       "text": "@tool Python 函数"
     },
     {
-      "id": "text-8",
+      "id": "text-108",
       "type": "text",
       "x": 400,
       "y": 235,
@@ -469,13 +479,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1098,
+      "seed": 2844,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 14274,
+      "versionNonce": 36972,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -487,7 +497,7 @@
       "text": "同步 / async · 模块级"
     },
     {
-      "id": "rect-6",
+      "id": "rectangle-6",
       "type": "rectangle",
       "x": 685,
       "y": 190,
@@ -495,7 +505,12 @@
       "height": 90,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-303",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -508,16 +523,16 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1105,
+      "seed": 1108,
       "strokeColor": "#2563eb",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 14365
+      "versionNonce": 14404
     },
     {
-      "id": "text-9",
+      "id": "text-109",
       "type": "text",
       "x": 700,
       "y": 205,
@@ -536,13 +551,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1112,
+      "seed": 2862,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 14456,
+      "versionNonce": 37206,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -554,7 +569,7 @@
       "text": "McpServer 配置"
     },
     {
-      "id": "text-10",
+      "id": "text-110",
       "type": "text",
       "x": 700,
       "y": 235,
@@ -573,13 +588,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1119,
+      "seed": 2880,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 14547,
+      "versionNonce": 37440,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -591,7 +606,7 @@
       "text": "stdio / Streamable HTTP"
     },
     {
-      "id": "rect-7",
+      "id": "rectangle-7",
       "type": "rectangle",
       "x": 985,
       "y": 190,
@@ -599,7 +614,12 @@
       "height": 90,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-304",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -621,7 +641,7 @@
       "versionNonce": 14638
     },
     {
-      "id": "text-11",
+      "id": "text-111",
       "type": "text",
       "x": 1000,
       "y": 205,
@@ -640,13 +660,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1133,
+      "seed": 2898,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 14729,
+      "versionNonce": 37674,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -658,7 +678,7 @@
       "text": "ModelAdapter（可选）"
     },
     {
-      "id": "text-12",
+      "id": "text-112",
       "type": "text",
       "x": 1000,
       "y": 235,
@@ -677,13 +697,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1140,
+      "seed": 2916,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 14820,
+      "versionNonce": 37908,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -695,15 +715,44 @@
       "text": "复用 Python SDK"
     },
     {
-      "id": "rect-8",
+      "id": "rectangle-8",
       "type": "rectangle",
       "x": 150,
-      "y": 400,
+      "y": 395,
       "width": 1200,
       "height": 62,
       "angle": 0,
       "backgroundColor": "#f8fafc",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-301",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-302",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-303",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-304",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-305",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-306",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-307",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -716,19 +765,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1147,
+      "seed": 1144,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 14911
+      "versionNonce": 14872
     },
     {
-      "id": "text-13",
+      "id": "text-113",
       "type": "text",
       "x": 175,
-      "y": 420,
+      "y": 415,
       "width": 647.28,
       "height": 22.5,
       "angle": 0,
@@ -744,13 +793,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1154,
+      "seed": 2934,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15002,
+      "versionNonce": 38142,
       "fontSize": 18,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -762,15 +811,32 @@
       "text": "PyO3 绑定 r_runtime._native（abi3-py311 · 异步桥接 · 版本化序列化 · 薄壳）"
     },
     {
-      "id": "rect-9",
+      "id": "rectangle-9",
       "type": "rectangle",
       "x": 85,
-      "y": 535,
+      "y": 530,
       "width": 390,
       "height": 100,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-305",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-308",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-310",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-311",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -783,19 +849,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1161,
+      "seed": 1162,
       "strokeColor": "#c2410c",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15093
+      "versionNonce": 15106
     },
     {
-      "id": "text-14",
+      "id": "text-114",
       "type": "text",
       "x": 100,
-      "y": 552,
+      "y": 548,
       "width": 126.48,
       "height": 21.25,
       "angle": 0,
@@ -811,13 +877,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1168,
+      "seed": 2952,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15184,
+      "versionNonce": 38376,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -829,10 +895,10 @@
       "text": "AgentRuntime"
     },
     {
-      "id": "text-15",
+      "id": "text-115",
       "type": "text",
       "x": 100,
-      "y": 582,
+      "y": 578,
       "width": 208.32,
       "height": 35.0,
       "angle": 0,
@@ -848,13 +914,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1175,
+      "seed": 2970,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15275,
+      "versionNonce": 38610,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -866,15 +932,28 @@
       "text": "Agent Loop · 上下文预算 · 重试\n取消 · checkpoint / resume"
     },
     {
-      "id": "rect-10",
+      "id": "rectangle-10",
       "type": "rectangle",
       "x": 515,
-      "y": 535,
+      "y": 530,
       "width": 390,
       "height": 100,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-306",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-308",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-309",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -887,19 +966,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1182,
+      "seed": 1180,
       "strokeColor": "#c2410c",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15366
+      "versionNonce": 15340
     },
     {
-      "id": "text-16",
+      "id": "text-116",
       "type": "text",
       "x": 530,
-      "y": 552,
+      "y": 548,
       "width": 137.02,
       "height": 21.25,
       "angle": 0,
@@ -915,13 +994,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1189,
+      "seed": 2988,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15457,
+      "versionNonce": 38844,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -933,10 +1012,10 @@
       "text": "ToolScheduler"
     },
     {
-      "id": "text-17",
+      "id": "text-117",
       "type": "text",
       "x": 530,
-      "y": 582,
+      "y": 578,
       "width": 138.88,
       "height": 35.0,
       "angle": 0,
@@ -952,13 +1031,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1196,
+      "seed": 3006,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15548,
+      "versionNonce": 39078,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -970,15 +1049,44 @@
       "text": "有界并发 · 串行屏障 · 超时\n取消 · 按请求顺序返回"
     },
     {
-      "id": "rect-11",
+      "id": "rectangle-11",
       "type": "rectangle",
       "x": 945,
-      "y": 535,
+      "y": 530,
       "width": 430,
       "height": 100,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-307",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-309",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-312",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-313",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-314",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-315",
+          "type": "arrow"
+        },
+        {
+          "id": "arrow-316",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -991,19 +1099,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1203,
+      "seed": 1198,
       "strokeColor": "#c2410c",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15639
+      "versionNonce": 15574
     },
     {
-      "id": "text-18",
+      "id": "text-118",
       "type": "text",
       "x": 960,
-      "y": 552,
+      "y": 548,
       "width": 252.96,
       "height": 21.25,
       "angle": 0,
@@ -1019,13 +1127,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1210,
+      "seed": 3024,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15730,
+      "versionNonce": 39312,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1037,10 +1145,10 @@
       "text": "ToolCatalog + ToolSource"
     },
     {
-      "id": "text-19",
+      "id": "text-119",
       "type": "text",
       "x": 960,
-      "y": 582,
+      "y": 578,
       "width": 173.6,
       "height": 35.0,
       "angle": 0,
@@ -1056,13 +1164,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1217,
+      "seed": 3042,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15821,
+      "versionNonce": 39546,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1074,15 +1182,20 @@
       "text": "每 turn 目录快照 · 统一调用接口\n策略（超时/并行/允许列表）"
     },
     {
-      "id": "rect-12",
+      "id": "rectangle-12",
       "type": "rectangle",
       "x": 85,
-      "y": 665,
+      "y": 660,
       "width": 390,
       "height": 95,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-310",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -1095,19 +1208,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1224,
+      "seed": 1216,
       "strokeColor": "#c2410c",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 15912
+      "versionNonce": 15808
     },
     {
-      "id": "text-20",
+      "id": "text-120",
       "type": "text",
       "x": 100,
-      "y": 682,
+      "y": 677,
       "width": 137.02,
       "height": 21.25,
       "angle": 0,
@@ -1123,13 +1236,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1231,
+      "seed": 3060,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16003,
+      "versionNonce": 39780,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1141,10 +1254,10 @@
       "text": "Protocol + 校验"
     },
     {
-      "id": "text-21",
+      "id": "text-121",
       "type": "text",
       "x": 100,
-      "y": 712,
+      "y": 707,
       "width": 190.96,
       "height": 35.0,
       "angle": 0,
@@ -1160,13 +1273,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1238,
+      "seed": 3078,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16094,
+      "versionNonce": 40014,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1178,15 +1291,20 @@
       "text": "版本化事件 / JSON schema 校验\nbwrap + seccomp 策略生成"
     },
     {
-      "id": "rect-13",
+      "id": "rectangle-13",
       "type": "rectangle",
       "x": 515,
-      "y": 665,
+      "y": 660,
       "width": 390,
       "height": 95,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-311",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -1199,19 +1317,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1245,
+      "seed": 1234,
       "strokeColor": "#c2410c",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16185
+      "versionNonce": 16042
     },
     {
-      "id": "text-22",
+      "id": "text-122",
       "type": "text",
       "x": 530,
-      "y": 682,
+      "y": 677,
       "width": 137.02,
       "height": 21.25,
       "angle": 0,
@@ -1227,13 +1345,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1252,
+      "seed": 3096,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16276,
+      "versionNonce": 40248,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1245,10 +1363,10 @@
       "text": "ModelProvider"
     },
     {
-      "id": "text-23",
+      "id": "text-123",
       "type": "text",
       "x": 530,
-      "y": 712,
+      "y": 707,
       "width": 243.04,
       "height": 35.0,
       "angle": 0,
@@ -1264,13 +1382,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1259,
+      "seed": 3114,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16367,
+      "versionNonce": 40482,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1282,15 +1400,20 @@
       "text": "OpenAI-compatible / DeepSeek\nFallback · Python bridge"
     },
     {
-      "id": "rect-14",
+      "id": "rectangle-14",
       "type": "rectangle",
       "x": 945,
-      "y": 665,
+      "y": 660,
       "width": 430,
       "height": 95,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-312",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -1303,19 +1426,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1266,
+      "seed": 1252,
       "strokeColor": "#c2410c",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16458
+      "versionNonce": 16276
     },
     {
-      "id": "text-24",
+      "id": "text-124",
       "type": "text",
       "x": 960,
-      "y": 682,
+      "y": 677,
       "width": 179.18,
       "height": 21.25,
       "angle": 0,
@@ -1331,13 +1454,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1273,
+      "seed": 3132,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16549,
+      "versionNonce": 40716,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1349,10 +1472,10 @@
       "text": "SandboxBackend 抽象"
     },
     {
-      "id": "text-25",
+      "id": "text-125",
       "type": "text",
       "x": 960,
-      "y": 712,
+      "y": 707,
       "width": 173.6,
       "height": 35.0,
       "angle": 0,
@@ -1368,13 +1491,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1280,
+      "seed": 3150,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16640,
+      "versionNonce": 40950,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1386,15 +1509,20 @@
       "text": "按需能力探测 · Linux bwrap\n能力不足 fail-closed"
     },
     {
-      "id": "rect-15",
+      "id": "rectangle-15",
       "type": "rectangle",
       "x": 85,
-      "y": 870,
+      "y": 865,
       "width": 330,
       "height": 110,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-313",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -1407,19 +1535,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1287,
+      "seed": 1270,
       "strokeColor": "#059669",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16731
+      "versionNonce": 16510
     },
     {
-      "id": "text-26",
+      "id": "text-126",
       "type": "text",
       "x": 100,
-      "y": 888,
+      "y": 883,
       "width": 242.42,
       "height": 21.25,
       "angle": 0,
@@ -1435,13 +1563,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1294,
+      "seed": 3168,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16822,
+      "versionNonce": 41184,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1453,10 +1581,10 @@
       "text": "Sandboxed Python Worker"
     },
     {
-      "id": "text-27",
+      "id": "text-127",
       "type": "text",
       "x": 100,
-      "y": 918,
+      "y": 913,
       "width": 208.32,
       "height": 35.0,
       "angle": 0,
@@ -1472,13 +1600,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1301,
+      "seed": 3186,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 16913,
+      "versionNonce": 41418,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1490,15 +1618,20 @@
       "text": "bwrap + seccomp + rlimit\n一次性子进程 · Linux"
     },
     {
-      "id": "rect-16",
+      "id": "rectangle-16",
       "type": "rectangle",
       "x": 445,
-      "y": 870,
+      "y": 865,
       "width": 300,
       "height": 110,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-314",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -1511,19 +1644,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1308,
+      "seed": 1288,
       "strokeColor": "#059669",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17004
+      "versionNonce": 16744
     },
     {
-      "id": "text-28",
+      "id": "text-128",
       "type": "text",
       "x": 460,
-      "y": 888,
+      "y": 883,
       "width": 94.86,
       "height": 21.25,
       "angle": 0,
@@ -1539,13 +1672,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1315,
+      "seed": 3204,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17095,
+      "versionNonce": 41652,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1557,10 +1690,10 @@
       "text": "McpClient"
     },
     {
-      "id": "text-29",
+      "id": "text-129",
       "type": "text",
       "x": 460,
-      "y": 918,
+      "y": 913,
       "width": 112.84,
       "height": 35.0,
       "angle": 0,
@@ -1576,13 +1709,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1322,
+      "seed": 3222,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17186,
+      "versionNonce": 41886,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1594,15 +1727,20 @@
       "text": "MCP 工具发现与调用\nserver 在沙箱外运行"
     },
     {
-      "id": "rect-17",
+      "id": "rectangle-17",
       "type": "rectangle",
       "x": 775,
-      "y": 870,
+      "y": 865,
       "width": 290,
       "height": 110,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-315",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -1615,19 +1753,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1329,
+      "seed": 1306,
       "strokeColor": "#059669",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17277
+      "versionNonce": 16978
     },
     {
-      "id": "text-30",
+      "id": "text-130",
       "type": "text",
       "x": 790,
-      "y": 888,
+      "y": 883,
       "width": 210.8,
       "height": 21.25,
       "angle": 0,
@@ -1643,13 +1781,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1336,
+      "seed": 3240,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17368,
+      "versionNonce": 42120,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1661,10 +1799,10 @@
       "text": "HostTool（显式 trusted）"
     },
     {
-      "id": "text-31",
+      "id": "text-131",
       "type": "text",
       "x": 790,
-      "y": 918,
+      "y": 913,
       "width": 104.16,
       "height": 35.0,
       "angle": 0,
@@ -1680,13 +1818,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1343,
+      "seed": 3258,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17459,
+      "versionNonce": 42354,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1698,15 +1836,20 @@
       "text": "宿主 Python 回调\n闭包 / 已有框架函数"
     },
     {
-      "id": "rect-18",
+      "id": "rectangle-18",
       "type": "rectangle",
       "x": 1095,
-      "y": 870,
+      "y": 865,
       "width": 310,
       "height": 110,
       "angle": 0,
       "backgroundColor": "#ffffff",
-      "boundElements": [],
+      "boundElements": [
+        {
+          "id": "arrow-316",
+          "type": "arrow"
+        }
+      ],
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
@@ -1719,19 +1862,19 @@
       "roundness": {
         "type": 3
       },
-      "seed": 1350,
+      "seed": 1324,
       "strokeColor": "#059669",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17550
+      "versionNonce": 17212
     },
     {
-      "id": "text-32",
+      "id": "text-132",
       "type": "text",
       "x": 1110,
-      "y": 888,
+      "y": 883,
       "width": 147.56,
       "height": 21.25,
       "angle": 0,
@@ -1747,13 +1890,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1357,
+      "seed": 3276,
       "strokeColor": "#172033",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17641,
+      "versionNonce": 42588,
       "fontSize": 17,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1765,10 +1908,10 @@
       "text": "NativeTool（预留）"
     },
     {
-      "id": "text-33",
+      "id": "text-133",
       "type": "text",
       "x": 1110,
-      "y": 918,
+      "y": 913,
       "width": 86.8,
       "height": 35.0,
       "angle": 0,
@@ -1784,13 +1927,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1364,
+      "seed": 3294,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17732,
+      "versionNonce": 42822,
       "fontSize": 14,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1802,7 +1945,7 @@
       "text": "Rust 进程内工具\n仅限明确可信逻辑"
     },
     {
-      "id": "text-34",
+      "id": "text-134",
       "type": "text",
       "x": 60,
       "y": 1050,
@@ -1821,13 +1964,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1371,
+      "seed": 3312,
       "strokeColor": "#475569",
       "strokeStyle": "solid",
       "strokeWidth": 1,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17823,
+      "versionNonce": 43056,
       "fontSize": 15,
       "fontFamily": 2,
       "lineHeight": 1.25,
@@ -1839,12 +1982,12 @@
       "text": "约定：工具名 mcp__<server>__<tool> · 沙箱探测按需触发 · 每个任务 P1.x 对应方案文档与追溯台账"
     },
     {
-      "id": "arrow-1",
+      "id": "arrow-301",
       "type": "arrow",
-      "x": 675,
-      "y": 360,
+      "x": 220,
+      "y": 280,
       "width": 0,
-      "height": 40,
+      "height": 115,
       "angle": 0,
       "backgroundColor": "transparent",
       "boundElements": [],
@@ -1858,13 +2001,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1378,
+      "seed": 6118,
       "strokeColor": "#2563eb",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 17914,
+      "versionNonce": 79534,
       "points": [
         [
           0,
@@ -1872,23 +2015,31 @@
         ],
         [
           0,
-          40
+          115
         ]
       ],
       "lastCommittedPoint": null,
       "startArrowhead": null,
       "endArrowhead": "arrow",
-      "startBinding": null,
-      "endBinding": null,
+      "startBinding": {
+        "elementId": "rectangle-4",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-8",
+        "focus": 0.15,
+        "gap": 2
+      },
       "elbowed": false
     },
     {
-      "id": "arrow-2",
+      "id": "arrow-302",
       "type": "arrow",
-      "x": 675,
-      "y": 462,
+      "x": 520,
+      "y": 280,
       "width": 0,
-      "height": 73,
+      "height": 115,
       "angle": 0,
       "backgroundColor": "transparent",
       "boundElements": [],
@@ -1902,13 +2053,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1385,
+      "seed": 6136,
       "strokeColor": "#2563eb",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 18005,
+      "versionNonce": 79768,
       "points": [
         [
           0,
@@ -1916,23 +2067,31 @@
         ],
         [
           0,
-          73
+          115
         ]
       ],
       "lastCommittedPoint": null,
       "startArrowhead": null,
       "endArrowhead": "arrow",
-      "startBinding": null,
-      "endBinding": null,
+      "startBinding": {
+        "elementId": "rectangle-5",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-8",
+        "focus": 0.15,
+        "gap": 2
+      },
       "elbowed": false
     },
     {
-      "id": "arrow-3",
+      "id": "arrow-303",
       "type": "arrow",
-      "x": 675,
-      "y": 780,
+      "x": 820,
+      "y": 280,
       "width": 0,
-      "height": 90,
+      "height": 115,
       "angle": 0,
       "backgroundColor": "transparent",
       "boundElements": [],
@@ -1946,13 +2105,13 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1392,
+      "seed": 6154,
       "strokeColor": "#2563eb",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 18096,
+      "versionNonce": 80002,
       "points": [
         [
           0,
@@ -1960,23 +2119,31 @@
         ],
         [
           0,
-          90
+          115
         ]
       ],
       "lastCommittedPoint": null,
       "startArrowhead": null,
       "endArrowhead": "arrow",
-      "startBinding": null,
-      "endBinding": null,
+      "startBinding": {
+        "elementId": "rectangle-6",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-8",
+        "focus": 0.15,
+        "gap": 2
+      },
       "elbowed": false
     },
     {
-      "id": "arrow-4",
+      "id": "arrow-304",
       "type": "arrow",
-      "x": 525,
-      "y": 585,
-      "width": -10,
-      "height": 0,
+      "x": 1120,
+      "y": 280,
+      "width": 0,
+      "height": 115,
       "angle": 0,
       "backgroundColor": "transparent",
       "boundElements": [],
@@ -1990,37 +2157,45 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1399,
-      "strokeColor": "#c2410c",
+      "seed": 6172,
+      "strokeColor": "#2563eb",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 18187,
+      "versionNonce": 80236,
       "points": [
         [
           0,
           0
         ],
         [
-          -10,
-          0
+          0,
+          115
         ]
       ],
       "lastCommittedPoint": null,
       "startArrowhead": null,
       "endArrowhead": "arrow",
-      "startBinding": null,
-      "endBinding": null,
+      "startBinding": {
+        "elementId": "rectangle-7",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-8",
+        "focus": 0.15,
+        "gap": 2
+      },
       "elbowed": false
     },
     {
-      "id": "arrow-5",
+      "id": "arrow-305",
       "type": "arrow",
-      "x": 905,
-      "y": 585,
-      "width": 40,
-      "height": 0,
+      "x": 220,
+      "y": 457,
+      "width": 0,
+      "height": 73,
       "angle": 0,
       "backgroundColor": "transparent",
       "boundElements": [],
@@ -2034,13 +2209,169 @@
       "opacity": 100,
       "roughness": 1,
       "roundness": null,
-      "seed": 1406,
+      "seed": 6190,
+      "strokeColor": "#2563eb",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 80470,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          73
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-8",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-9",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-306",
+      "type": "arrow",
+      "x": 710,
+      "y": 457,
+      "width": 0,
+      "height": 73,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a6",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6208,
+      "strokeColor": "#2563eb",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 80704,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          73
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-8",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-10",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-307",
+      "type": "arrow",
+      "x": 1160,
+      "y": 457,
+      "width": 0,
+      "height": 73,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a7",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6226,
+      "strokeColor": "#2563eb",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 80938,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          73
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-8",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-11",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-308",
+      "type": "arrow",
+      "x": 475,
+      "y": 580,
+      "width": 40,
+      "height": 0,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a8",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6244,
       "strokeColor": "#c2410c",
       "strokeStyle": "solid",
       "strokeWidth": 2,
       "updated": 1797825051092,
       "version": 1,
-      "versionNonce": 18278,
+      "versionNonce": 81172,
       "points": [
         [
           0,
@@ -2054,8 +2385,472 @@
       "lastCommittedPoint": null,
       "startArrowhead": null,
       "endArrowhead": "arrow",
-      "startBinding": null,
-      "endBinding": null,
+      "startBinding": {
+        "elementId": "rectangle-9",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-10",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-309",
+      "type": "arrow",
+      "x": 905,
+      "y": 580,
+      "width": 40,
+      "height": 0,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a9",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6262,
+      "strokeColor": "#c2410c",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 81406,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          40,
+          0
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-10",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-11",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-310",
+      "type": "arrow",
+      "x": 280,
+      "y": 630,
+      "width": 0,
+      "height": 30,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a10",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6280,
+      "strokeColor": "#c2410c",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 81640,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          30
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-9",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-12",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-311",
+      "type": "arrow",
+      "x": 560,
+      "y": 660,
+      "width": 160,
+      "height": 30,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a11",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6298,
+      "strokeColor": "#c2410c",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 81874,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          -15
+        ],
+        [
+          -160,
+          -15
+        ],
+        [
+          -160,
+          -30
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-13",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-9",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-312",
+      "type": "arrow",
+      "x": 1160,
+      "y": 630,
+      "width": 0,
+      "height": 30,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a12",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6316,
+      "strokeColor": "#c2410c",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 82108,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          30
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-11",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-14",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-313",
+      "type": "arrow",
+      "x": 1160,
+      "y": 630,
+      "width": 910,
+      "height": 235,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a13",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6334,
+      "strokeColor": "#059669",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 82342,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          167
+        ],
+        [
+          -910,
+          167
+        ],
+        [
+          -910,
+          235
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-11",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-15",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-314",
+      "type": "arrow",
+      "x": 1160,
+      "y": 630,
+      "width": 565,
+      "height": 235,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a14",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6352,
+      "strokeColor": "#059669",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 82576,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          167
+        ],
+        [
+          -565,
+          167
+        ],
+        [
+          -565,
+          235
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-11",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-16",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-315",
+      "type": "arrow",
+      "x": 1160,
+      "y": 630,
+      "width": 240,
+      "height": 235,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a15",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6370,
+      "strokeColor": "#059669",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 82810,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          167
+        ],
+        [
+          -240,
+          167
+        ],
+        [
+          -240,
+          235
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-11",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-17",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "elbowed": false
+    },
+    {
+      "id": "arrow-316",
+      "type": "arrow",
+      "x": 1160,
+      "y": 630,
+      "width": 90,
+      "height": 235,
+      "angle": 0,
+      "backgroundColor": "transparent",
+      "boundElements": [],
+      "fillStyle": "solid",
+      "frameId": null,
+      "groupIds": [],
+      "index": "a16",
+      "isDeleted": false,
+      "link": null,
+      "locked": false,
+      "opacity": 100,
+      "roughness": 1,
+      "roundness": null,
+      "seed": 6388,
+      "strokeColor": "#059669",
+      "strokeStyle": "solid",
+      "strokeWidth": 2,
+      "updated": 1797825051092,
+      "version": 1,
+      "versionNonce": 83044,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          167
+        ],
+        [
+          90,
+          167
+        ],
+        [
+          90,
+          235
+        ]
+      ],
+      "lastCommittedPoint": null,
+      "startArrowhead": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "rectangle-11",
+        "focus": 0.15,
+        "gap": 2
+      },
+      "endBinding": {
+        "elementId": "rectangle-18",
+        "focus": 0.15,
+        "gap": 2
+      },
       "elbowed": false
     }
   ],
