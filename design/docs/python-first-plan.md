@@ -3,7 +3,7 @@
 - 版本：v1.0
 - 日期：2026-12-21
 - 负责：架构（Claude）、实现（Codex）、测试（CodeBuddy）
-- 状态：P0 已完成，P1、P2、P3 已实现并通过独立验收，P4 已实现并通过本地验证，待独立验收与 CI 基准记录，P5 待实现
+- 状态：P0 已完成，P1、P2、P3、P4.1、P4.2 已实现并通过独立验收，CI 基准记录待分支发布后补充，P5 待实现
 
 ## 1. 背景与目标
 
@@ -178,8 +178,8 @@ Rust 内核（语言中立 crate）
 | P3.fix | 已验证 | `8bf1a8c06269c4a9f2908f1f18e46b59d34b336d`；独立验收测试 `635e506dbdb27fcf7016b32aea3028aabec260b6` | 独立验收：`cargo test -p r-runtime-sandbox --lib parallel_workers_overlap_and_are_reaped` 连续 30 次通过（0 失败） | 仅改测试，保留直接子进程即时回收、全部后代消失（1 秒内有界等待）和原并发耗时断言，未弱化安全断言 |
 | P3.1 | 已验证 | `c25c994f45660b47a0cb2f1b68d4b759b6e80c60`；独立验收测试 `635e506dbdb27fcf7016b32aea3028aabec260b6` | 独立验收：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 无警告；`cargo test --workspace` 60 通过、1 忽略；`maturin develop --locked` 成功；Python 单测 43 通过；集成 35 通过（HostTool 11 项连续 5 次通过） | `HostTool` 显式信任、闭包、异步、参数校验、三来源同批执行、并发顺序、上下文、恢复、超时、取消、输出限制与脱敏；补充同步并发无 GIL 死锁、异步超时后容量恢复、排队等待槽位时取消不执行且不泄漏槽位、注册后信任撤销不执行回调、拒绝将 `PythonTool` 包装为 `HostTool` 用例 |
 | P3.2 | 已验证 | `9516302db6b79b8441fb8a9dfeaa61d161743775`；独立验收测试 `635e506dbdb27fcf7016b32aea3028aabec260b6` | 独立验收：审查 README、`docs/security.md`、`docs/architecture.md`：三来源对照表、HostTool 未沙箱与显式信任、与沙箱工具/MCP 对比、从 `@tool`/`PythonTool` 迁移指引及“失败不降级到宿主”均明确 | D2/D8 兼容性审查与宿主权限、取消限制说明 |
-| P4.1 | 已实现，待独立验收 | `884a4d54cf31192597535f3aa0aee4840eca8279` | `cargo test -p r-runtime-sandbox --lib` 连续 5 次各 15 通过、1 忽略；`cargo clippy -p r-runtime-sandbox --all-targets` 无警告 | 真实 bwrap 验证嵌套挂载、符号链接、写白名单、取消与超时后进程树 1 秒内消失、畸形帧、超限、崩溃与脱敏。模拟 user namespace 拒绝，用固定脚本消除并发 fork 时测试夹具的 ETXTBSY |
-| P4.2 | 本地已验证，待 CI 记录与独立验收 | `P4.2: Measure Linux sandbox startup and first-call latency` | release 模式 `sandbox_latency` 通过，各组 100 个样本；p50/p95（ms）为启动 16.82/18.57、完整调用（已缓存探测）73.74/77.92、首次完整调用 79.04/84.75 | `docs/performance.md` 记录环境、实测输出与 CI 复现步骤，每次调用均使用新进程 |
+| P4.1 | 已验证 | `884a4d54cf31192597535f3aa0aee4840eca8279`；独立验收测试 `2166b16a63e246bfbfccd814e47c26aed1e79c02` | 独立验收：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 无警告；`cargo test --workspace` 65 通过、1 忽略；`maturin develop --locked` 成功；Python 单测 43 通过、集成 35 通过；`cargo test -p r-runtime-sandbox --lib` 连续 5 次各 15 通过、1 忽略；`reaps_worker` 两项连续 10 次通过 | 真实 bwrap 验证嵌套挂载、符号链接、写白名单、取消与超时后进程树 1 秒内消失、畸形帧、超限、崩溃与脱敏。补充成功响应携带非空 error 字段拒绝用例；响应校验拒绝未知字段、非对象/数组帧、错误响应非空 value、截断与尾随文档，失败保持关闭且无诊断泄漏 |
+| P4.2 | 已验证（本地复现，CI 基准待记录） | `e2a9a20e0cee948ee443b7bee92f233a531ec180` | 独立验收：`cargo test --locked --release -p r-runtime-sandbox sandbox_latency -- --ignored --nocapture` 通过，各组 100 个样本；本次实测 p50/p95（ms）为启动 16.79/19.65、完整调用（已缓存探测）73.76/75.65、首次完整调用 78.84/82.09，与文档记录一致 | `docs/performance.md` 环境、计时范围、5 次预热丢弃、nearest-rank p50/p95 与测试实现一致；每次调用使用新进程；`.github/workflows/linux.yml` 的 `test` 作业包含该命令，CI 运行记录待分支发布后补充 |
 | P5.1 | 未开始 | - | - | - |
 | P5.2 | 未开始 | - | - | - |
 
@@ -202,6 +202,8 @@ P4.1 限定私有 v1 响应为单个 JSON 对象，拒绝未知字段、带非�
 取消与超时测试要求宿主 procfs 可用且系统能回收被重新托管的进程。P4.2 本机 release 链接器
 提示忽略已弃用的优化设置 `1`，构建与测量成功。分支发布后从 Linux 工作流 `test` 作业记录运行 ID、
 提交、环境与三组结果，见 `docs/performance.md`。
+
+独立验收记录（CodeBuddy，2026-12-21）：审查提交 884a4d5（P4.1）与 e2a9a20（P4.2），新增仅测试提交 `2166b16a63e246bfbfccd814e47c26aed1e79c02`（P4.verify，补充畸形协议帧矩阵中成功响应携带非空 error 字段的拒绝用例；未改实现代码）。验收命令与结果：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 无警告；`cargo test --workspace` 65 通过、1 忽略（基准默认忽略）；`maturin develop --locked` 成功（cp311-abi3）；`python -m unittest discover -s tests/python -v` 43 通过；`python -m unittest discover -s tests/integration -v` 35 通过（真实 bwrap 与本地 MCP fixture）；`cargo test -p r-runtime-sandbox --lib` 连续 5 次各 15 通过、1 忽略；取消/超时进程树回收两项 `reaps_worker` 连续 10 次通过；基准独立复现 `cargo test --locked --release -p r-runtime-sandbox sandbox_latency -- --ignored --nocapture` 通过，输出 Linux 7.0.0-30-generic x86_64、bubblewrap 0.11.1、rustc 1.100.1、Python 3.14.4、i7-10875H，startup p50/p95 16.79/19.65 ms、full-cached-probe 73.76/75.65 ms、full-first-call 78.84/82.09 ms（与 docs/performance.md 记录相符；每组 5 次预热丢弃、100 样本、nearest-rank p50/p95、每次新进程及计时口径与实现一致；CI workflow 命令一致，CI 运行记录待分支发布后补充）。独立核验 P4.1 安全矩阵：嵌套只读/可写挂载与符号链接不能越权读取或修改宿主/受保护文件，写白名单外写入失败且授权输出持久化；配置符号链接解析到禁止或受保护根时策略拒绝；取消与超时后直接子进程、worker、子进程与孙进程均在 1 秒内从宿主 procfs 消失，断言未弱化；畸形帧（空输出、非 JSON、位置数组、未知字段、版本不符、缺字段、错误响应非空 value、成功响应非空 error、截断、多文档、超大帧/stderr/结果）与工具崩溃/信号退出分类正确且不泄漏 canary；user namespace 探测失败与缺失/不可用 bwrap 均 fail-closed 且缓存失败，不执行工具也不回退宿主执行。响应校验改动仅在既有沙箱执行路径内收紧（拒绝未知字段、非对象帧、错误响应非空 value、读管道错误），未发现 P1–P3 行为回归或宿主降级路径。未发现 P4 实现缺陷或需求偏差。
 
 P3 本地验证（Codex，2026-12-21，Linux / CPython 3.11.18，待独立验收）：
 
