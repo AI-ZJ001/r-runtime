@@ -74,3 +74,23 @@ Rust validates tool names, arguments, schemas, limits, and allowed roots. It bui
 The first release fails when bubblewrap or the required namespaces are unavailable. The sandbox protects Python tool workers, not the Python host or model adapter. It does not use Docker and does not yet provide cgroup CPU or memory quotas.
 
 The sandbox integration test runs a real Python worker inside bubblewrap and verifies that it can read an allowed file while an outside canary remains inaccessible.
+
+## Wheel and Linux CI
+
+Build locally with `maturin build --locked --release -i python3.12`. Maturin audits
+the host ABI. The Linux workflow uses a manylinux_2_28 x86_64 build image for
+the CPython 3.12 artifact. Bubblewrap remains a system prerequisite.
+
+Provision two disposable, trusted self-hosted Linux x64 runners for the workflow.
+Both need bubblewrap with `--bind-fd`, `--ro-bind-fd`, seccomp and working user,
+PID, IPC and network namespaces. Missing capabilities fail the job.
+
+- `r-runtime-sandbox` needs stable Rust and Python 3.11+ on PATH.
+- `r-runtime-wheel` starts without a checkout or Rust. Set `CONDA_PYTHON` and
+  `PYENV_PYTHON` to absolute paths to independent conda and pyenv CPython 3.12
+  installations with venv and pip support. Use a shared build for pyenv.
+  The job installs the artifact offline into fresh environments and runs
+  a local model → sandboxed tool → model round trip without API keys.
+
+Run `python -m unittest discover -s tests/integration -v` with the extension
+installed to exercise a temporary standalone interpreter locally.

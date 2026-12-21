@@ -72,4 +72,9 @@ class LayoutTests(unittest.TestCase):
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         assert Path(sys.base_prefix) == Path(sys.argv[1])
+    else:
+        from r_runtime import _native, _worker
+
+        for module in (r_runtime, _native, _worker):
+            assert Path(module.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
     smoke()

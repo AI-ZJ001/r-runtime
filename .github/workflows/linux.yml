@@ -1,0 +1,50 @@
+name: Linux
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: [self-hosted, linux, x64, r-runtime-sandbox]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require working namespaces
+        run: bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-net --ro-bind / / -- /usr/bin/true
+      - run: cargo test --locked --workspace
+      - run: PYTHONPATH=python python3 -m unittest discover -s tests/python -v
+
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: x86_64
+          manylinux: "2_28"
+          args: --locked --release --out dist -i python3.12
+      - run: cp tests/integration/test_layout.py dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-wheel
+          path: dist/
+
+  installed:
+    needs: wheel
+    runs-on: [self-hosted, linux, x64, r-runtime-wheel]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-wheel
+      - name: Exercise installed package without a checkout or Rust
+        run: |
+          test ! -e Cargo.toml
+          test ! -e python/r_runtime
+          if command -v rustc || command -v cargo; then exit 1; fi
+          for python in "$CONDA_PYTHON" "$PYENV_PYTHON"; do
+            venv=$(mktemp -d)
+            "$python" -m venv "$venv"
+            "$venv/bin/python" -I -m pip install --no-index --no-deps ./*.whl
+            "$venv/bin/python" -I test_layout.py
+          done
+          "$venv/bin/python" -m unittest -v test_layout
