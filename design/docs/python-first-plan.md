@@ -3,7 +3,7 @@
 - 版本：v1.0
 - 日期：2026-12-21
 - 负责：架构（Claude）、实现（Codex）、测试（CodeBuddy）
-- 状态：P0 已完成，P1、P2、P3 已实现并通过独立验收，P4.1 已实现待独立验收，P4.2 起待实现
+- 状态：P0 已完成，P1、P2、P3 已实现并通过独立验收，P4 已实现并通过本地验证，待独立验收与 CI 基准记录，P5 待实现
 
 ## 1. 背景与目标
 
@@ -155,11 +155,11 @@ Rust 内核（语言中立 crate）
 | --- | --- | --- | --- | --- |
 | R1 | D1, D2, D3 | P1.1, P2.3, P3.1–P3.2, P5.2 | `python/r_runtime/tools.py`, `mcp.py`, README | `tests/python/test_tools_decorator.py`, `tests/python/test_mcp_config.py`, `tests/python/test_host_tool.py` |
 | R2 | D2, D9 | P1.1, P2.1, P2.3, P3.1–P3.2 | `python/r_runtime/__init__.py`, `docs/architecture.md` | `tests/python/test_public_types.py` |
-| R3 | D1, D4, D6, D7, D8 | P0, P1.2, P2.1–P2.3, P3.1 | `crates/core`, `crates/model`, `crates/tools`, `crates/mcp`, `crates/runtime/src/host.rs` | `cargo test --workspace`, `tests/integration/test_host_callbacks.py` |
+| R3 | D1, D4, D6, D7, D8 | P0, P1.2, P2.1–P2.3, P3.1, P4.1–P4.2 | `crates/core`, `crates/model`, `crates/tools`, `crates/mcp`, `crates/runtime/src/host.rs`, `crates/sandbox` | `cargo test --workspace`, `tests/integration/test_host_callbacks.py`, `sandbox_latency`（`docs/performance.md`） |
 | R4 | D5, D6, D8 | P1.2, P2.1, P2.3, P3.1–P3.2, P3.fix, P4.1 | `crates/sandbox`, `docs/security.md` | `tests/python/test_host_tool.py`、真实 bwrap 混合调用、`parallel_workers_overlap_and_are_reaped`、`crates/sandbox/src/tests/security.rs`（真实 bwrap 挂载、取消与超时进程树） |
 | R5 | D4, D7, D8 | P2, P3 | `crates/tools`, `crates/mcp`, `crates/runtime/src/host.rs`, `python/r_runtime` | `tests/integration/test_mcp.py`, `crates/mcp/tests/client.rs`, `tests/integration/test_host_callbacks.py` |
-| R6 | D5, D8 | P1.2, P2.3, P3.1, P4.1 | `crates/runtime`, `crates/sandbox`, `python/r_runtime/runtime.py` | `first_call_fails_closed_and_caches_namespace_denial`、`tests/integration/test_sandbox.py`、 `test_parallel_order_context_and_nonblocking_sync`（隐藏 bwrap） |
-| R7 | D5, D7, D8 | P1.2, P2.2, P2.3, P3.1, P4.1 | `python/r_runtime/errors.py`, `crates/sandbox`, `crates/mcp`, `crates/runtime/src/host.rs`, `python/r_runtime/_bridge.py` | `malformed_frames_and_crashes_are_classified_without_diagnostics`、 `tests/integration/test_mcp.py`, `tests/integration/test_host_callbacks.py` |
+| R6 | D5, D8 | P1.2, P2.3, P3.1, P4.1–P4.2 | `crates/runtime`, `crates/sandbox`, `python/r_runtime/runtime.py` | `first_call_fails_closed_and_caches_namespace_denial`、`tests/integration/test_sandbox.py`、`test_parallel_order_context_and_nonblocking_sync`（隐藏 bwrap）、`sandbox_latency` 首次与已缓存探测对比 |
+| R7 | D5, D7, D8 | P1.2, P2.2, P2.3, P3.1, P4.1 | `python/r_runtime/errors.py`, `crates/sandbox`, `crates/mcp`, `crates/runtime/src/host.rs`, `python/r_runtime/_bridge.py` | `malformed_frames_and_crashes_are_classified_without_diagnostics`、`tests/integration/test_mcp.py`, `tests/integration/test_host_callbacks.py` |
 | R8 | D9 | P1.3, P5.1 | `crates/runtime/Cargo.toml`, CI | `maturin build`, 干净环境安装测试 |
 
 ### 5.2 追溯台账（每个任务完成后更新）
@@ -178,10 +178,30 @@ Rust 内核（语言中立 crate）
 | P3.fix | 已验证 | `8bf1a8c06269c4a9f2908f1f18e46b59d34b336d`；独立验收测试 `635e506dbdb27fcf7016b32aea3028aabec260b6` | 独立验收：`cargo test -p r-runtime-sandbox --lib parallel_workers_overlap_and_are_reaped` 连续 30 次通过（0 失败） | 仅改测试，保留直接子进程即时回收、全部后代消失（1 秒内有界等待）和原并发耗时断言，未弱化安全断言 |
 | P3.1 | 已验证 | `c25c994f45660b47a0cb2f1b68d4b759b6e80c60`；独立验收测试 `635e506dbdb27fcf7016b32aea3028aabec260b6` | 独立验收：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace` 无警告；`cargo test --workspace` 60 通过、1 忽略；`maturin develop --locked` 成功；Python 单测 43 通过；集成 35 通过（HostTool 11 项连续 5 次通过） | `HostTool` 显式信任、闭包、异步、参数校验、三来源同批执行、并发顺序、上下文、恢复、超时、取消、输出限制与脱敏；补充同步并发无 GIL 死锁、异步超时后容量恢复、排队等待槽位时取消不执行且不泄漏槽位、注册后信任撤销不执行回调、拒绝将 `PythonTool` 包装为 `HostTool` 用例 |
 | P3.2 | 已验证 | `9516302db6b79b8441fb8a9dfeaa61d161743775`；独立验收测试 `635e506dbdb27fcf7016b32aea3028aabec260b6` | 独立验收：审查 README、`docs/security.md`、`docs/architecture.md`：三来源对照表、HostTool 未沙箱与显式信任、与沙箱工具/MCP 对比、从 `@tool`/`PythonTool` 迁移指引及“失败不降级到宿主”均明确 | D2/D8 兼容性审查与宿主权限、取消限制说明 |
-| P4.1 | 已实现，待独立验收 | `P4.1: Harden sandbox response validation and test Linux isolation` | `cargo test -p r-runtime-sandbox --lib` 连续 5 次各 15 通过、1 忽略；`cargo clippy -p r-runtime-sandbox --all-targets` 无警告 | 真实 bwrap 验证嵌套挂载、符号链接、写白名单、取消与超时后进程树 1 秒内消失、畸形帧、超限、崩溃与脱敏。模拟 user namespace 拒绝，用固定脚本消除并发 fork 时测试夹具的 ETXTBSY |
-| P4.2 | 未开始 | - | - | - |
+| P4.1 | 已实现，待独立验收 | `884a4d54cf31192597535f3aa0aee4840eca8279` | `cargo test -p r-runtime-sandbox --lib` 连续 5 次各 15 通过、1 忽略；`cargo clippy -p r-runtime-sandbox --all-targets` 无警告 | 真实 bwrap 验证嵌套挂载、符号链接、写白名单、取消与超时后进程树 1 秒内消失、畸形帧、超限、崩溃与脱敏。模拟 user namespace 拒绝，用固定脚本消除并发 fork 时测试夹具的 ETXTBSY |
+| P4.2 | 本地已验证，待 CI 记录与独立验收 | `P4.2: Measure Linux sandbox startup and first-call latency` | release 模式 `sandbox_latency` 通过，各组 100 个样本；p50/p95（ms）为启动 16.82/18.57、完整调用（已缓存探测）73.74/77.92、首次完整调用 79.04/84.75 | `docs/performance.md` 记录环境、实测输出与 CI 复现步骤，每次调用均使用新进程 |
 | P5.1 | 未开始 | - | - | - |
 | P5.2 | 未开始 | - | - | - |
+
+P4 本地验证（Codex，2026-12-21，Linux，Rust 测试与性能基准使用系统 CPython 3.14.4，Python 测试使用仓库虚拟环境 CPython 3.11.18）：
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo fmt --all -- --check  # 通过
+cargo clippy --workspace  # 通过，无警告
+cargo clippy -p r-runtime-sandbox --all-targets  # 通过，无警告
+cargo test --workspace  # 65 通过，1 忽略（下行单独运行）
+cargo test --locked --release -p r-runtime-sandbox sandbox_latency -- --ignored --nocapture  # 1 通过
+source .venv/bin/activate
+maturin develop --locked  # 成功，cp311-abi3
+python -m unittest discover -s tests/python -v  # 43 通过
+python -m unittest discover -s tests/integration -v  # 35 通过，含隐藏 bwrap 后拒绝执行
+```
+
+P4.1 限定私有 v1 响应为单个 JSON 对象，拒绝未知字段、带非空值的错误响应和管道读取错误。
+取消与超时测试要求宿主 procfs 可用且系统能回收被重新托管的进程。P4.2 本机 release 链接器
+提示忽略已弃用的优化设置 `1`，构建与测量成功。分支发布后从 Linux 工作流 `test` 作业记录运行 ID、
+提交、环境与三组结果，见 `docs/performance.md`。
 
 P3 本地验证（Codex，2026-12-21，Linux / CPython 3.11.18，待独立验收）：
 

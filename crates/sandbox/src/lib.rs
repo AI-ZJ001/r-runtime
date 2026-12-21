@@ -1270,6 +1270,31 @@ def read_text(path):
         use r_runtime_tools::{ToolRegistry, ToolScheduler};
         use std::{fs, sync::Arc, time::Instant};
 
+        let config = python_config().expect("python3 and sysconfig are required");
+        let bwrap = discover_bwrap().expect("bubblewrap is required");
+        for (program, flag) in [
+            (Path::new("uname"), "-srm"),
+            (bwrap.as_path(), "--version"),
+            (Path::new("rustc"), "-V"),
+            (config.python_executable.as_path(), "-V"),
+        ] {
+            let output = StdCommand::new(program).arg(flag).output().unwrap();
+            assert!(output.status.success());
+            println!("{}", String::from_utf8(output.stdout).unwrap().trim());
+        }
+        let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap();
+        let cpu = cpuinfo
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                matches!(key.trim(), "model name" | "Hardware").then(|| value.trim())
+            })
+            .unwrap_or("unknown CPU");
+        println!(
+            "cpu={cpu} available_parallelism={}",
+            std::thread::available_parallelism().unwrap()
+        );
+
         let package = tempfile::tempdir().unwrap();
         let input = tempfile::tempdir().unwrap();
         fs::write(input.path().join("file"), "hello").unwrap();
@@ -1281,15 +1306,25 @@ def read_text(path):
         // Keep the launch plan and scheduler identical, but skip worker and tool imports.
         fs::write(package.path().join("startup.py"),
             "import sys\nsys.stdin.buffer.read()\nprint('{\"protocol_version\":1,\"tool_call_id\":\"call\",\"ok\":true,\"value\":\"hello\"}')\n").unwrap();
-        for module in ["startup", "r_runtime._worker"] {
-            let mut config = python_config().unwrap();
-            config.worker_module = module.into();
-            let executor = SandboxedPythonExecutor::new(config).unwrap();
-            executor.check_sandbox().await.unwrap();
-            let registry = ToolRegistry::new(vec![spec(package.path(), input.path())]).unwrap();
-            let scheduler = ToolScheduler::new(registry, Arc::new(executor), 1).unwrap();
+        for (label, module, cached) in [
+            ("startup", "startup", true),
+            ("full-cached-probe", "r_runtime._worker", true),
+            ("full-first-call", "r_runtime._worker", false),
+        ] {
+            let make_scheduler = || {
+                let mut config = config.clone();
+                config.worker_module = module.into();
+                let executor = Arc::new(SandboxedPythonExecutor::new(config).unwrap());
+                let registry = ToolRegistry::new(vec![spec(package.path(), input.path())]).unwrap();
+                ToolScheduler::new(registry, executor, 1).unwrap()
+            };
+            let mut scheduler = make_scheduler();
             let mut samples = Vec::new();
             for i in 0..105 {
+                // Warmups populate the per-executor probe cache in the first two series.
+                if !cached {
+                    scheduler = make_scheduler();
+                }
                 let batch = vec![call()];
                 let token = CancellationToken::new();
                 let start = Instant::now();
@@ -1302,7 +1337,7 @@ def read_text(path):
             }
             samples.sort_by(f64::total_cmp);
             println!(
-                "{module} n=100 p50={:.2} ms p95={:.2} ms",
+                "{label} n=100 p50={:.2} ms p95={:.2} ms",
                 samples[49], samples[94]
             );
         }

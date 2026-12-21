@@ -1,23 +1,71 @@
 # Measuring sandboxed calls
 
-On an idle namespace-enabled Linux host, run the same benchmark as Linux CI.
+## Local Linux baseline
+
+On December 21, 2026, one release run on an Ubuntu 26.04.1 LTS development
+host with system CPython (`/usr/bin/python3`) produced the following output.
+
+```text
+Linux 7.0.0-30-generic x86_64
+bubblewrap 0.11.1
+rustc 1.100.1 (20ddd0171 2026-11-25)
+Python 3.14.4
+cpu=Intel(R) Core(TM) i7-10875H CPU @ 2.30GHz available_parallelism=16
+startup n=100 p50=16.82 ms p95=18.57 ms
+full-cached-probe n=100 p50=73.74 ms p95=77.92 ms
+full-first-call n=100 p50=79.04 ms p95=84.75 ms
+```
+
+The first full call had a 5.30 ms higher median than a full call with the
+capability check cached. A cached check still leaves the full cost of a
+fresh interpreter, worker imports and sandbox per tool. The minimal startup
+measurement alone would understate this workload by about 57 ms at p50.
+These differences compare separate sample sets and cannot isolate the cost
+of individual operations.
+
+## Reproduce
+
+From the checkout root, use a Linux host with working user, PID, IPC and
+network namespaces, seccomp, bubblewrap with FD mounts and Python 3.11+.
+Run outside a virtual environment to use the system interpreter as above.
 
 ```sh
+export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --locked --release -p r-runtime-sandbox sandbox_latency -- --ignored --nocapture
 ```
 
-The test times one serial `ToolScheduler::execute_batch` call through result
-delivery. Both series use the same schema validation, mounts, seccomp, pipes,
-bubblewrap, interpreter, working directory and response validation. The startup
-baseline drains stdin and prints a fixed frame, so it includes minimal IPC and
-Python module dispatch. The second series loads the real worker, applies limits,
-imports a tool and reads a small UTF-8 file. Each series discards five warmups
-and reports the nearest-rank median and p95 of 100 fresh processes in milliseconds.
-Construction and the one-time capability probe are outside the timer.
+The existing `Linux` workflow in `.github/workflows/linux.yml` runs that command
+on the self-hosted `r-runtime-sandbox` runner. After the branch is published,
+capture the environment and three timing lines from the `test` job's
+“Measure sandbox startup and full tool latency” step with the run ID and
+commit for a separate CI baseline. There is no latency threshold.
 
-The development sandbox denied bubblewrap's NETLINK_ROUTE socket during the
-probe. No successful calls were timed here. Use the Linux job's two output lines
-for the target machine before attributing any latency to cold starts.
+## What the timer includes
+
+The ignored `sandbox_latency` test in `crates/sandbox/src/lib.rs` times one
+serial `ToolScheduler::execute_batch` through result delivery with a monotonic
+clock. Each sample validates arguments, launches real bubblewrap and Python
+with the same mounts, pipes and seccomp policy, waits for exit and validates
+a response. The test checks every result against `hello`.
+
+| Series | Probe | Worker |
+| --- | --- | --- |
+| `startup` | Cached | Fresh Python module drains stdin and prints a fixed response |
+| `full-cached-probe` | Cached | Fresh `r_runtime._worker` applies limits, imports the tool and reads a five-byte file |
+| `full-first-call` | Included each time | Same full tool with a new executor for each sample |
+
+Each series discards five warmups, then reports nearest-rank p50 and p95
+(samples 50 and 95 of 100 sorted durations). The first two series reuse the
+scheduler and executor. The third includes bubblewrap discovery, its help
+check and the namespace probe. Construction, fixture setup and environment
+capture are outside all timers.
+
+Cold start here means a fresh process. Filesystem caches can be warm.
+The host was shared, with no CPU pinning or frequency controls. Interpreter,
+installation layout, kernel and load affect the results. The test excludes
+model calls, Python host bindings, network time and concurrent tool contention.
+
+## Isolation and reuse
 
 Keep one worker per call pending measurements against application latency budgets.
 Pooling a used interpreter retains module globals, imported extensions, descriptors,
