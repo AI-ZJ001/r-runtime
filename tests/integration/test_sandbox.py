@@ -1,10 +1,12 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from r_runtime import ModelEvent, PythonTool, Runtime, SandboxPolicy
 
@@ -32,6 +34,22 @@ def without_bubblewrap():
 
 
 class SandboxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_worker_does_not_inherit_host_environment(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "sample.py").write_text(
+                "import os\n"
+                "def run():\n"
+                "    return any(name in os.environ for name in "
+                "('DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'R_RUNTIME_TEST_SECRET'))\n"
+            )
+            tool = PythonTool(
+                name="test_tool", description="Check environment", import_path="sample:run",
+                import_roots=(root,), input_schema={"type": "object"},
+            )
+            with patch.dict(os.environ, {"R_RUNTIME_TEST_SECRET": "host-only"}):
+                result = await Runtime(model=LocalModel(), tools=[tool]).run("check")
+            self.assertEqual(result.text, "false")
+
     def test_without_bubblewrap(self):
         command = without_bubblewrap()
         subprocess.run([*command, sys.executable, "-c", """

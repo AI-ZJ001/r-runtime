@@ -5,7 +5,8 @@ build-backend = "maturin"
 [project]
 name = "r-runtime"
 version = "0.1.0"
-description = "A Rust-owned agent runtime with a Python API"
+description = "Python agents with a Rust runtime, sandboxed Linux tools and MCP clients"
+readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 
