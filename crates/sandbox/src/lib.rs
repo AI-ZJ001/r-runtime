@@ -287,12 +287,11 @@ impl SandboxedPythonExecutor {
         if response.protocol_version != 1 || response.tool_call_id != call.id {
             return Err(SandboxError::InvalidResult);
         }
-        if !response.ok {
-            return Err(SandboxError::Worker(
-                response.error.unwrap_or_else(|| "tool failed".into()),
-            ));
+        match (response.ok, response.error) {
+            (true, None) => Ok(response.value),
+            (false, Some(error)) => Err(SandboxError::Worker(error)),
+            _ => Err(SandboxError::InvalidResult),
         }
-        response.value.ok_or(SandboxError::InvalidResult)
     }
 }
 
@@ -355,8 +354,7 @@ struct WorkerResponse {
     protocol_version: u32,
     tool_call_id: String,
     ok: bool,
-    #[serde(default)]
-    value: Option<Value>,
+    value: Value,
     #[serde(default)]
     error: Option<String>,
 }
@@ -807,6 +805,159 @@ mod tests {
                 matches!(err, ToolError::Execution { message, .. } if message.contains("failed to start"))
             );
         }
+    }
+
+    #[test]
+    fn failed_namespace_probe_refuses_to_create_executor() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fake_bwrap(dir.path(), "echo 'user namespace denied' >&2; exit 1");
+        assert!(matches!(
+            SandboxedPythonExecutor::new(config),
+            Err(SandboxError::SandboxUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_exit_and_protocol_errors_are_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |frame: &'static str, code: i32| {
+            let dir = &dir;
+            async move {
+                let script = format!(
+                    "case \"$*\" in *--seccomp*) cat >/dev/null; printf '%s' '{frame}'; exit {code};; esac"
+                );
+                let executor =
+                    SandboxedPythonExecutor::new(fake_bwrap(dir.path(), &script)).unwrap();
+                executor
+                    .execute_linux(
+                        spec(dir.path(), dir.path()),
+                        call(),
+                        CancellationToken::new(),
+                    )
+                    .await
+            }
+        };
+        for frame in [
+            "not json",
+            r#"{"protocol_version":2,"tool_call_id":"call","ok":true,"value":1}"#,
+            r#"{"protocol_version":1,"tool_call_id":"other","ok":true,"value":1}"#,
+            r#"{"protocol_version":1,"tool_call_id":"call","ok":true}"#,
+            r#"{"protocol_version":1,"ok":true,"value":1}"#,
+            r#"{"protocol_version":1,"tool_call_id":"call","ok":false,"value":null}"#,
+        ] {
+            assert!(matches!(
+                run(frame, 0).await,
+                Err(SandboxError::InvalidResult)
+            ));
+        }
+        let success = r#"{"protocol_version":1,"tool_call_id":"call","ok":true,"value":null}"#;
+        assert_eq!(run(success, 0).await.unwrap(), Value::Null);
+        assert!(
+            matches!(run(success, 42).await, Err(SandboxError::Worker(message)) if message.contains("42"))
+        );
+        let raised = r#"{"protocol_version":1,"tool_call_id":"call","ok":false,"value":null,"error":"tool raised ValueError"}"#;
+        assert!(
+            matches!(run(raised, 0).await, Err(SandboxError::Worker(message)) if message == "tool raised ValueError")
+        );
+    }
+
+    #[test]
+    fn replacing_a_validated_workdir_before_pinning_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let roots = canonical_roots(std::slice::from_ref(&work), "write").unwrap();
+        std::fs::rename(&work, dir.path().join("old")).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        assert!(matches!(
+            pin_directory(&roots[0]),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_keeps_original_output_mount_during_rename() {
+        use std::fs;
+        use tokio::time::{Duration, sleep, timeout};
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("package");
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        let original = temp.path().join("original");
+        for dir in [&package, &input, &output] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(input.join("file"), "original").unwrap();
+        fs::write(temp.path().join("secret"), "private").unwrap();
+        std::os::unix::fs::symlink(temp.path().join("secret"), input.join("link")).unwrap();
+        fs::write(
+            package.join("runtime_fixture.py"),
+            r#"
+from pathlib import Path
+import os, resource, time
+
+def read_text(path):
+    source = Path(path)
+    assert source.read_text() == "original"
+    try:
+        source.write_text("changed")
+        return "wrote input"
+    except OSError:
+        pass
+    try:
+        source.with_name("link").read_text()
+        return "read outside"
+    except OSError:
+        pass
+    Path("ready").touch()
+    while not Path("continue").exists():
+        time.sleep(0.01)
+    Path("result").write_text("done")
+    return "ok"
+
+def crash(path):
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    Path("crashing").touch()
+    os.abort()
+"#,
+        )
+        .unwrap();
+        let executor = SandboxedPythonExecutor::new(python_config().unwrap()).unwrap();
+        let mut tool = spec(&package, &input);
+        tool.sandbox
+            .write_roots
+            .push(output.to_string_lossy().into_owned());
+        let mut request = call();
+        request.arguments = serde_json::json!({"path":input.join("file")}).to_string();
+        let run = executor.execute_linux(tool.clone(), request, CancellationToken::new());
+        let replace = async {
+            while !output.join("ready").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            fs::rename(&output, &original).unwrap();
+            fs::create_dir(&output).unwrap();
+            fs::write(original.join("continue"), "").unwrap();
+            Ok::<_, SandboxError>(())
+        };
+        let (result, ()) = timeout(Duration::from_secs(10), async {
+            tokio::try_join!(run, replace)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, "ok");
+        assert_eq!(fs::read_to_string(original.join("result")).unwrap(), "done");
+        assert!(!output.join("result").exists());
+        assert_eq!(fs::read_to_string(input.join("file")).unwrap(), "original");
+
+        tool.import_path = "runtime_fixture:crash".into();
+        let crash = executor
+            .execute_linux(tool, call(), CancellationToken::new())
+            .await;
+        assert!(output.join("crashing").exists());
+        assert!(
+            matches!(crash, Err(SandboxError::WorkerFailedToStart(status)) if !status.success())
+        );
     }
 
     #[tokio::test]
