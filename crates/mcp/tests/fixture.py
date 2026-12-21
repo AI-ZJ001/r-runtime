@@ -23,6 +23,12 @@ def tool(name):
     }
 
 
+def record_started():
+    if path := os.getenv("STARTED"):
+        with open(path, "w") as f:
+            f.write(str(os.getpid()))
+
+
 def handle(frame):
     global initialized, changed, list_count
     assert frame["jsonrpc"] == "2.0"
@@ -31,9 +37,19 @@ def handle(frame):
     notifications = []
     if method == "initialize":
         assert "capabilities" in params and params["clientInfo"]["name"] == "r-runtime"
+        if mode == "missing":
+            capabilities = {}
+        elif mode == "nochange":
+            capabilities = {"tools": {"listChanged": False}}
+        elif mode == "oldversion":
+            capabilities = {"tools": {}}
+        elif mode == "badcap":
+            capabilities = {"tools": {"listChanged": "yes"}}
+        else:
+            capabilities = {"tools": {"listChanged": True}}
         result = {
-            "protocolVersion": "unknown" if mode == "version" else "2025-06-18",
-            "capabilities": {} if mode == "missing" else {"tools": {"listChanged": True}},
+            "protocolVersion": {"version": "unknown", "oldversion": "2024-11-05"}.get(mode, "2025-06-18"),
+            "capabilities": capabilities,
             "serverInfo": {"name": "fixture", "version": "1"},
         }
     elif method == "notifications/initialized":
@@ -48,7 +64,15 @@ def handle(frame):
                 result["nextCursor"] = "two"
         else:
             list_count += 1
-            result = {"tools": [tool("new" if changed else "echo.it")], "nextCursor": "two"}
+            if mode == "toomany":
+                result = {"tools": [tool(f"t{i}") for i in range(4097)]}
+            else:
+                name = {
+                    "emptyname": "",
+                    "longname": "x" * 129,
+                    "controlname": "bad\nname",
+                }.get(mode, "echo_it" if mode == "collision" else ("new" if changed else "echo.it"))
+                result = {"tools": [tool(name)], "nextCursor": "two"}
     else:
         assert method == "tools/call"
         assert params["name"] == "echo.it"
@@ -57,22 +81,31 @@ def handle(frame):
             changed = True
             notifications.append(notification)
         if action == "crash":
+            record_started()
             print("private-canary", file=sys.stderr)
             os._exit(17)
         if action == "slow":
-            if path := os.getenv("STARTED"):
-                with open(path, "w") as f:
-                    f.write(str(os.getpid()))
+            record_started()
             time.sleep(20)
         if action == "error":
             return [{"jsonrpc": "2.0", "id": frame["id"],
                      "error": {"code": -32602, "message": "private-canary"}}]
-        result = {
-            "content": [{"type": "text", "text": os.getenv("LABEL", "ok")}],
-            "structuredContent": {"lists": list_count},
-            "isError": action == "fail",
-            "_meta": {"private": "private-canary"},
-        }
+        if action == "badresult":
+            result = {"content": "not-an-array"}
+        elif action == "envcheck":
+            result = {
+                "content": [{"type": "text", "text": json.dumps({
+                    "keys": sorted(os.environ), "label": os.getenv("LABEL"),
+                    "path": os.getenv("PATH"),
+                })}],
+            }
+        else:
+            result = {
+                "content": [{"type": "text", "text": os.getenv("LABEL", "ok")}],
+                "structuredContent": {"lists": list_count},
+                "isError": action == "fail",
+                "_meta": {"private": "private-canary"},
+            }
     return [*notifications, {"jsonrpc": "2.0", "id": -1 if mode == "badid" else frame["id"],
                              "result": result}]
 
@@ -138,7 +171,9 @@ if __name__ == "__main__":
         serve_http()
     else:
         for line in sys.stdin:
-            if mode == "oversize":
+            if mode == "hang":
+                time.sleep(20)
+            elif mode == "oversize":
                 print("x" * (4 * 1024 * 1024 + 1), flush=True)
             elif mode == "broken":
                 print("not json", flush=True)

@@ -1,9 +1,11 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from r_runtime import McpServer, ModelEvent, PythonTool, Runtime
 
@@ -141,3 +143,95 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         finally:
             peer.kill()
             await peer.wait()
+
+    async def test_deny_filter_empty_allow_and_tool_name_collision(self):
+        for options in ({"deny_tools": ["echo.it"]}, {"allow_tools": []}):
+            with self.subTest(options=options):
+                model = LocalModel((ECHO, "ok"))
+                runtime = Runtime(model=model, mcp_servers=[server(**options)])
+                data = json.loads((await runtime.run("test")).text)
+                remaining = [] if options.get("allow_tools") == [] else ["mcp__local__other"]
+                self.assertEqual(model.catalogs, [remaining, remaining])
+                self.assertIn("not registered", data[0]["error"]["message"])
+        model = LocalModel()
+        runtime = Runtime(model=model, mcp_servers=[
+            McpServer("local", sys.executable, (str(FIXTURE), "collision")),
+        ])
+        with self.assertRaisesRegex(RuntimeError, "MCP tool name"):
+            await runtime.run("test")
+        self.assertEqual(model.catalogs, [])
+
+    async def test_remote_errors_and_metadata_are_redacted(self):
+        for action in ("error", "fail"):
+            with self.subTest(action=action):
+                model = LocalModel((ECHO, action))
+                runtime = Runtime(model=model, mcp_servers=[server()])
+                async with asyncio.timeout(5):
+                    events = [event async for event in runtime.stream("test")]
+                self.assertNotIn("private-canary", repr(events))
+                finished = next(event for event in events if event.type == "tool_finished")
+                self.assertEqual(finished.data["error"]["code"], "tool_error")
+                self.assertNotIn(
+                    "private-canary", json.dumps(finished.data["error"])
+                )
+        model = LocalModel((ECHO, "change"))
+        runtime = Runtime(model=model, mcp_servers=[server()])
+        result = await runtime.run("test")
+        self.assertNotIn("private-canary", result.text)
+        first = json.loads(result.text)[0]
+        self.assertNotIn("_meta", first)
+        self.assertEqual(first["content"][0]["text"], "ok")
+
+    async def test_stdio_child_environment_is_isolated(self):
+        with patch.dict(os.environ, {"R_RUNTIME_TEST_SECRET": "host-secret"}):
+            model = LocalModel((ECHO, "envcheck"))
+            runtime = Runtime(model=model, mcp_servers=[server(env={"LABEL": "isolated"})])
+            result = await runtime.run("test")
+        self.assertNotIn("host-secret", result.text)
+        first = json.loads(result.text)[0]
+        info = json.loads(first["content"][0]["text"])
+        self.assertLessEqual(set(info["keys"]), {"LABEL", "PATH", "LC_CTYPE"})
+        self.assertEqual(info["label"], "isolated")
+        self.assertEqual(info["path"], "/usr/local/bin:/usr/bin:/bin")
+
+    async def test_timeout_and_crash_reap_stdio_child(self):
+        for action, code in (("crash", "tool_error"), ("slow", "tool_timeout")):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                started = Path(directory, "started")
+                model = LocalModel((ECHO, action))
+                runtime = Runtime(model=model, mcp_servers=[
+                    server(env={"STARTED": str(started)}, tool_timeouts_ms={"echo.it": 250}),
+                ])
+                async with asyncio.timeout(5):
+                    result = await runtime.run("test")
+                data = json.loads(result.text)
+                self.assertEqual(data[0]["error"]["code"], code)
+                pid = started.read_text()
+                self.assertTrue(pid)
+                process = Path("/proc", pid)
+                for _ in range(300):
+                    if not process.exists():
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertFalse(process.exists(), f"child PID {pid} was not reaped")
+                model.calls = [(ECHO, "ok")]
+                self.assertEqual((await runtime.run("test")).turns, 2)
+
+    async def test_server_filters_prevent_connection(self):
+        blocked = McpServer("blocked", "/definitely/missing/mcp-binary")
+        for kwargs in ({"deny_mcp_servers": ["blocked"]}, {"allow_mcp_servers": ["local"]}):
+            with self.subTest(kwargs=kwargs):
+                model = LocalModel()
+                runtime = Runtime(model=model, mcp_servers=[server(), blocked], **kwargs)
+                await runtime.run("test")
+                self.assertEqual(model.catalogs, [[ECHO, "mcp__local__other"]])
+
+    async def test_discovery_timeout_fails_before_model(self):
+        model = LocalModel()
+        runtime = Runtime(model=model, mcp_servers=[
+            McpServer("local", sys.executable, (str(FIXTURE), "hang"), discovery_timeout_ms=150),
+        ])
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            async with asyncio.timeout(5):
+                await runtime.run("test")
+        self.assertEqual(model.catalogs, [])

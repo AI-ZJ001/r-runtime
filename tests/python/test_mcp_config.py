@@ -10,10 +10,26 @@ class McpConfigTests(unittest.TestCase):
     def test_validates_transport_name_filters_and_timeouts(self):
         for options in ({}, {"command": "x", "url": "https://example.org"},
                         {"url": "file:///tmp/test"}, {"url": "http://user@host"},
+                        {"url": "http://user:pass@host"}, {"url": "ftp://host"},
+                        {"url": "https://host/path#fragment"}, {"url": "http://host:0"},
                         {"url": "http://host", "args": ["arg"]}, {"command": ""},
-                        {"command": "x", "timeout_ms": 0}, {"command": "x", "args": "arg"},
+                        {"command": "   "}, {"command": "x\0y"},
+                        {"command": "x", "timeout_ms": 0},
+                        {"command": "x", "timeout_ms": True},
+                        {"command": "x", "discovery_timeout_ms": 0},
+                        {"command": "x", "discovery_timeout_ms": 600001},
+                        {"command": "x", "args": "arg"},
+                        {"command": "x", "args": ["bad\0arg"]},
+                        {"command": "x", "env": {"A=B": "v"}},
+                        {"command": "x", "env": {"A": "bad\0value"}},
+                        {"command": "x", "env": {"A": 1}},
                         {"command": "x", "allow_tools": "all"},
-                        {"command": "x", "tool_timeouts_ms": {"one": 600001}}):
+                        {"command": "x", "allow_tools": [1]},
+                        {"command": "x", "deny_tools": "all"},
+                        {"command": "x", "tool_timeouts_ms": {"one": 600001}},
+                        {"command": "x", "tool_timeouts_ms": {"one": 0}},
+                        {"command": "x", "tool_timeouts_ms": {"one": True}},
+                        {"command": "x", "tool_timeouts_ms": {1: 100}}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 McpServer("test", **options)
         for name in ("", "a__b", "a/b", "a" * 121):
@@ -29,6 +45,18 @@ class McpConfigTests(unittest.TestCase):
             self.assertEqual([m["name"] for m in mounts], ["a"])
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 Runtime(model=object(), mcp_servers=servers * 2)
+            Runtime(model=object(), mcp_servers=servers[:1], allow_mcp_servers=[])
+            self.assertNotIn("mcp_servers_json", native.NativeRuntime.call_args.kwargs)
+
+    def test_mount_filters_and_server_entries_validate_types(self):
+        with patch.object(r_runtime, "_native", create=True):
+            with self.assertRaises(TypeError):
+                Runtime(model=object(), mcp_servers=["not-a-server"])
+            for kwargs in ({"allow_mcp_servers": "a"},
+                           {"deny_mcp_servers": ["a\0b"]},
+                           {"allow_mcp_servers": ["a", 1]}):
+                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                    Runtime(model=object(), **kwargs)
 
     def test_transport_parameters_are_private_in_repr(self):
         self.assertNotIn("private", repr(McpServer("a", "private", env={"x": "private"})))
