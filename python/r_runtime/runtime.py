@@ -20,6 +20,7 @@ class Runtime:
         *,
         tools: Iterable[PythonTool] = (),
         model: str | object | None = None,
+        provider: str = "deepseek",
         max_turns: int = 20,
         max_tool_calls: int = 64,
         max_concurrency: int = 4,
@@ -29,8 +30,13 @@ class Runtime:
         from . import _native
 
         model_adapter = None if model is None or isinstance(model, str) else PythonModelBridge(model)
-        if model_adapter is None and not os.environ.get("DEEPSEEK_API_KEY"):
-            raise builtins.RuntimeError("DEEPSEEK_API_KEY must be set before creating Runtime")
+        if provider not in ("deepseek", "openai"):
+            raise ValueError("provider must be deepseek or openai")
+        if provider == "openai" and (not isinstance(model, str) or not model.strip()):
+            raise ValueError("provider='openai' requires a model name")
+        key = f"{provider.upper()}_API_KEY"
+        if model_adapter is None and not os.environ.get(key):
+            raise builtins.RuntimeError(f"{key} must be set before creating Runtime")
         if not 1 <= max_turns <= 1000:
             raise ValueError("max_turns must be between 1 and 1000")
         if not 1 <= max_tool_calls <= 10_000:
@@ -84,6 +90,7 @@ class Runtime:
             str(Path(sys.executable).resolve()),
             json.dumps(sorted(python_roots)),
             model_adapter,
+            provider,
         )
 
     async def run(self, prompt: str) -> RunResult:

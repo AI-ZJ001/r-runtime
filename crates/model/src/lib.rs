@@ -144,17 +144,21 @@ pub trait ModelProvider: Send + Sync {
     async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream>;
 }
 
-/// DeepSeek's OpenAI-compatible Chat Completions provider.
-pub struct DeepSeekProvider {
+/// DeepSeek's Chat Completions dialect.
+#[derive(Debug)]
+pub struct DeepSeekProvider(OpenAIProvider);
+
+/// Streaming OpenAI Chat Completions.
+pub struct OpenAIProvider {
     client: reqwest::Client,
     endpoint: Url,
     model: String,
     api_key: String,
 }
 
-impl fmt::Debug for DeepSeekProvider {
+impl fmt::Debug for OpenAIProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DeepSeekProvider")
+        f.debug_struct("OpenAIProvider")
             .field("endpoint", &self.endpoint)
             .field("model", &self.model)
             .field("api_key", &"[REDACTED]")
@@ -170,6 +174,51 @@ impl DeepSeekProvider {
         let base_url =
             std::env::var("DEEPSEEK_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
         let model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
+        Self::new(api_key, base_url, model)
+    }
+
+    pub fn new(
+        api_key: impl Into<String>,
+        base_url: impl AsRef<str>,
+        model: impl Into<String>,
+    ) -> ModelResult<Self> {
+        OpenAIProvider::new(api_key, base_url, model).map(Self)
+    }
+
+    pub fn model(&self) -> &str {
+        self.0.model()
+    }
+
+    fn request_body(&self, request: &ModelRequest) -> Value {
+        let mut body = request_body(request, self.model());
+        // Avoid replaying hidden reasoning fields in tool-call messages.
+        body["thinking"] = json!({"type": "disabled"});
+        body
+    }
+}
+
+#[async_trait]
+impl ModelProvider for DeepSeekProvider {
+    async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
+        validate_request(&request)?;
+        self.0.send(self.request_body(&request)).await
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAIProvider {
+    async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
+        validate_request(&request)?;
+        self.send(request_body(&request, self.model())).await
+    }
+}
+
+impl OpenAIProvider {
+    pub fn from_env(model: impl Into<String>) -> ModelResult<Self> {
+        let api_key = std::env::var("OPENAI_API_KEY")
+            .map_err(|_| ModelError::Configuration("OPENAI_API_KEY is not set".into()))?;
+        let base_url = std::env::var("OPENAI_BASE_URL")
+            .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
         Self::new(api_key, base_url, model)
     }
 
@@ -213,13 +262,8 @@ impl DeepSeekProvider {
     pub fn model(&self) -> &str {
         &self.model
     }
-}
 
-#[async_trait]
-impl ModelProvider for DeepSeekProvider {
-    async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
-        validate_request(&request)?;
-        let body = request_body(&request, &self.model);
+    async fn send(&self, body: Value) -> ModelResult<ModelStream> {
         let response = self
             .client
             .post(self.endpoint.clone())
@@ -447,9 +491,6 @@ fn request_body(request: &ModelRequest, default_model: &str) -> Value {
         "model": request.model.as_deref().unwrap_or(default_model),
         "messages": messages.collect::<Vec<_>>(),
         "stream": true,
-        // DeepSeek thinking mode can require replaying hidden reasoning fields
-        // in every assistant tool-call message. V1 intentionally disables it.
-        "thinking": { "type": "disabled" },
     });
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
@@ -726,7 +767,7 @@ mod tests {
         assert!(!debug.contains("unit-test-secret"));
         assert!(debug.contains("[REDACTED]"));
         assert_eq!(provider.model(), DEFAULT_MODEL);
-        assert!(provider.endpoint.as_str().ends_with("/chat/completions"));
+        assert!(provider.0.endpoint.as_str().ends_with("/chat/completions"));
     }
 
     #[test]
@@ -749,7 +790,14 @@ mod tests {
             temperature: None,
             max_tokens: None,
         };
-        let body = request_body(&request, DEFAULT_MODEL);
+        let openai =
+            OpenAIProvider::new("test-key", "https://example.org/v1", "test-model").unwrap();
+        let body = request_body(&request, openai.model());
+        assert_eq!(body["model"], "test-model");
+        assert!(body.get("thinking").is_none());
+        assert_eq!(openai.endpoint.path(), "/v1/chat/completions");
+        let provider = DeepSeekProvider::new("test-key", DEFAULT_BASE_URL, DEFAULT_MODEL).unwrap();
+        let body = provider.request_body(&request);
         assert_eq!(body["model"], DEFAULT_MODEL);
         assert_eq!(body["stream"], true);
         assert_eq!(body["thinking"]["type"], "disabled");
@@ -813,6 +861,15 @@ mod tests {
 
     #[tokio::test]
     async fn deepseek_provider_decodes_mocked_stream_and_sends_tool_request() {
+        check_stream(true).await;
+    }
+
+    #[tokio::test]
+    async fn openai_provider_decodes_mocked_stream_and_sends_tool_request() {
+        check_stream(false).await;
+    }
+
+    async fn check_stream(deepseek: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -853,7 +910,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!(body["model"], DEFAULT_MODEL);
-            assert_eq!(body["thinking"]["type"], "disabled");
+            if deepseek {
+                assert_eq!(body["thinking"]["type"], "disabled");
+            } else {
+                assert!(body.get("thinking").is_none());
+                assert!(header_text.starts_with("POST /v1/chat/completions "));
+            }
             assert_eq!(body["tools"][0]["function"]["name"], "read_text");
 
             let response_body = concat!(
@@ -870,8 +932,17 @@ mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
         });
 
-        let provider =
-            DeepSeekProvider::new("test-key", format!("http://{address}"), DEFAULT_MODEL).unwrap();
+        let provider: Box<dyn ModelProvider> = if deepseek {
+            Box::new(
+                DeepSeekProvider::new("test-key", format!("http://{address}"), DEFAULT_MODEL)
+                    .unwrap(),
+            )
+        } else {
+            Box::new(
+                OpenAIProvider::new("test-key", format!("http://{address}/v1"), DEFAULT_MODEL)
+                    .unwrap(),
+            )
+        };
         let request = ModelRequest {
             model: None,
             messages: vec![Message::user("read a file")],

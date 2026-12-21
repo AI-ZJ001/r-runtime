@@ -5,7 +5,7 @@ use pyo3::{
     prelude::*,
 };
 use r_runtime_core::AgentRuntime;
-use r_runtime_model::{DeepSeekProvider, ModelProvider};
+use r_runtime_model::{DeepSeekProvider, ModelProvider, OpenAIProvider};
 use r_runtime_protocol::{PythonToolSpec, RuntimeConfig, RuntimeEvent};
 use r_runtime_sandbox::{SandboxConfig, SandboxedPythonExecutor};
 use r_runtime_tools::{ToolRegistry, ToolScheduler};
@@ -24,13 +24,14 @@ struct PyNativeRuntime {
 #[pymethods]
 impl PyNativeRuntime {
     #[new]
-    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None))]
+    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider="deepseek"))]
     fn new(
         config_json: &str,
         tools_json: &str,
         python_executable: &str,
         python_roots_json: &str,
         model_adapter: Option<Py<PyAny>>,
+        provider: &str,
     ) -> PyResult<Self> {
         let config: RuntimeConfig = serde_json::from_str(config_json)
             .map_err(|err| PyValueError::new_err(format!("invalid Runtime config: {err}")))?;
@@ -39,12 +40,23 @@ impl PyNativeRuntime {
             .map_err(|err| PyValueError::new_err(format!("invalid tool registry: {err}")))?;
         let python_roots: Vec<std::path::PathBuf> = serde_json::from_str(python_roots_json)
             .map_err(|err| PyValueError::new_err(format!("invalid Python runtime roots: {err}")))?;
-        let provider: Arc<dyn ModelProvider> = match model_adapter {
-            Some(adapter) => Arc::new(python_provider::PythonModelProvider::new(adapter)),
-            None => Arc::new(
+        let provider: Arc<dyn ModelProvider> = match (model_adapter, provider) {
+            (Some(adapter), "deepseek") => {
+                Arc::new(python_provider::PythonModelProvider::new(adapter))
+            }
+            (None, "openai") => Arc::new(
+                OpenAIProvider::from_env(&config.model)
+                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
+            ),
+            (None, "deepseek") => Arc::new(
                 DeepSeekProvider::from_env()
                     .map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
             ),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "invalid provider or adapter combination",
+                ));
+            }
         };
         let registry =
             ToolRegistry::new(tools).map_err(|err| PyValueError::new_err(err.to_string()))?;

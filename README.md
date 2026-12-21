@@ -21,6 +21,13 @@ export DEEPSEEK_API_KEY="..."
 
 The provider reads `DEEPSEEK_BASE_URL` and `DEEPSEEK_MODEL` when set. Defaults are `https://api.deepseek.com` and `deepseek-flash`. The key is never part of Runtime configuration or worker environment.
 
+To use the native OpenAI Chat Completions provider, set `OPENAI_API_KEY` and
+pass `Runtime(provider="openai", model="your-model-name", tools=[...])`.
+`OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`. Use a model supporting
+streamed Chat Completions and the options you supply. Both native providers
+handle tool calls in Rust. Pass a Python adapter as `model` with the default
+provider setting to use your own client.
+
 ## Example
 
 Python tool source must be importable from an explicitly allowed source directory. Sandbox roots must be absolute paths.
