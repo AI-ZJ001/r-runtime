@@ -1,0 +1,201 @@
+# r-runtime Python-first 方案（Linux 首发）
+
+- 版本：v1.0
+- 日期：2026-12-21
+- 负责：架构（Claude）、实现（Codex）、测试（CodeBuddy）
+- 状态：P0 已完成，P1 起待实现
+
+## 1. 背景与目标
+
+### 1.1 用户画像
+
+目标用户是**写 Python 的 agent 开发者**：他们只想 `pip install r-runtime` 后 import 我的包，
+用自己的 Python 函数定义工具，用 Python 写业务逻辑和模型适配，不需要了解 Rust，也不需要改变
+原来的开发方式。
+
+Rust 内核负责 agent loop、模型流解析、工具调度、并发、取消、超时、上下文预算、状态一致性、
+参数校验和沙箱进程生命周期，但这些能力对 Python 用户透明。
+
+### 1.2 本期目标（Linux）
+
+- Python 用户导入即可用：`@tool` 定义工具，`Agent` / `Runtime` 运行 agent。
+- 保持现有公开 API（`Runtime`、`PythonTool`、`SandboxPolicy`、`ModelAdapter` 等）零破坏，只做加法。
+- Rust 内核保持语言中立、可复用的 crate 边界。
+- 工具来源可扩展：Python 沙箱 worker、MCP client、显式受信任的宿主函数、未来的 Rust 原生工具。
+- 非沙箱路径不依赖 bubblewrap；使用沙箱工具时 Linux 上严格 fail-closed。
+- 每个需求可追溯到设计决策、代码模块、测试和提交。
+
+### 1.3 非目标（本期不做，留接口）
+
+- macOS / Windows 沙箱后端（先做通 Linux，再评估其他平台）。
+- 独立的 JSON-RPC server、TS SDK（核心 crate 保持可承载，本期不交付）。
+- worker 进程池复用（先测冷启动开销，不在无安全设计下复用）。
+- 摘要式上下文压缩、多 agent、持久化会话、docker 沙箱。
+
+## 2. 需求清单
+
+| ID | 需求 | 验收标准 |
+| --- | --- | --- |
+| R1 | Python 开发者零门槛使用 | 仅写 Python 即可定义工具并运行 agent；README 示例可直接运行 |
+| R2 | 现有公开 API 兼容 | 现有 `tests/python` 全部通过；`__all__` 变更走兼容审查并更新文档 |
+| R3 | Rust 承担控制面 | loop、模型流、调度并发、取消、超时、预算、校验均在 Rust crate 内实现并通过 Rust 测试 |
+| R4 | 沙箱安全不回退 | 沙箱工具在 Linux 上由 bwrap + seccomp 隔离，能力不足时 fail-closed，不降级到宿主执行 |
+| R5 | 工具来源可扩展 | 内部工具抽象支持 Python worker / MCP / 宿主受信任工具，核心调度器不感知来源 |
+| R6 | 沙箱能力按需检测 | 没有沙箱工具时构造 Runtime 不要求 bwrap；首次沙箱调用或显式检查时才探测并给出可操作错误 |
+| R7 | 错误对 Python 用户友好且安全 | 区分环境启动失败、工具执行失败、超时、取消；不泄漏密钥/文件内容 |
+| R8 | 打包与构建兼容 | PyO3 启用 abi3-py311，一份 wheel 覆盖 3.11+；干净环境安装可用；CI 覆盖 Rust/Python/沙箱测试 |
+
+## 3. 目标架构
+
+架构图见 `design/pic/python-first-architecture.excalidraw`（同目录附 `.svg`）。
+
+### 3.1 分层与信任边界
+
+```text
+Python 用户代码
+  Agent / Runtime · @tool 函数 · McpServer 配置 · ModelAdapter
+        │
+        ▼
+PyO3 绑定 r_runtime._native（abi3-py311，薄壳）
+        │  序列化配置 / 事件 / 异步桥接
+        ▼
+Rust 内核（语言中立 crate）
+  protocol · core(AgentRuntime) · model · tools(ToolCatalog/ToolScheduler) · sandbox
+        │
+        ├─ ModelProvider：OpenAI-compatible / DeepSeek / Fallback / Python bridge
+        └─ ToolSource：
+             ├─ Sandboxed Python Worker ──▶ bwrap + seccomp + rlimit（Linux）
+             ├─ McpClient ────────────────▶ stdio / Streamable HTTP MCP server
+             ├─ HostTool（显式 trusted）──▶ 宿主 Python 进程回调
+             └─ NativeTool（预留）
+```
+
+信任边界：只有沙箱 worker 及其子进程位于 OS 沙箱内；Python 宿主进程、MCP server、host 工具都在
+宿主权限下运行，必须在类型和文档中明确区分。
+
+### 3.2 关键设计决策
+
+| ID | 决策 | 理由 |
+| --- | --- | --- |
+| D1 | 公开入口保持 Python 包，Rust 只作为内部内核与 PyO3 扩展 | 用户是 Python 开发者，不为技术实现付额外心智成本 |
+| D2 | 现有 `Runtime`/`PythonTool`/`SandboxPolicy` 只做加法；新增 `Agent`、`@tool` 作为更顺手的门面 | 兼容性硬要求，同时降低新用户入门成本 |
+| D3 | `@tool` 从函数 `__file__` 自动推断 `import_roots`，支持显式覆盖 | 去掉样板参数；仍要求工具是模块级可导入函数，保证沙箱内能重新导入 |
+| D4 | 内部引入 `ToolSource` / `ToolCatalog`，把“来源发现”和“调度执行”分离 | MCP 动态工具、Python worker、宿主工具共用一套调度、策略和事件 |
+| D5 | 沙箱探测延迟到 SandboxedPythonExecutor 创建/首次使用；Runtime 构造不强制 bwrap | 仅在真正需要隔离时要求 Linux 沙箱能力，避免无工具/纯宿主路径被阻塞 |
+| D6 | 沙箱策略仍是工具执行器配置，不属于工具 schema；`ToolPolicy` 表达超时/并行/审批/输出限制 | 不同来源（沙箱 worker、MCP、host）需要各自的策略字段，不能混在一起 |
+| D7 | MCP client 作为独立 crate：stdio + Streamable HTTP；工具名命名空间 `mcp__<server>__<tool>`；每模型 turn 快照工具目录 | 接生态标准；避免 turn 内工具目录变化导致模型引用失效；MCP server 默认在沙箱外 |
+| D8 | 新增 `HostTool` 且必须显式声明受信任，用于闭包/框架已有函数；不走沙箱 | 兼容 Python 生态的真实易用性需求，同时绝不静默取消隔离 |
+| D9 | PyO3 切 `abi3-py311`；协议字段带版本号并只做加法演进 | 解决 wheel 与 Python 小版本绑定、以及多版本协议兼容问题 |
+| D10 | 每个实现任务带任务编号（如 `P1.2`）提交，并更新第 5 节追溯台账 | 实现、测试、设计三者可互相追溯 |
+
+## 4. 阶段与任务
+
+### P0 方案、架构图与基线
+
+| 任务 | 产出 | 状态 |
+| --- | --- | --- |
+| P0.1 | 本方案文档 `design/docs/python-first-plan.md` | 已完成 |
+| P0.2 | 架构图 `design/pic/python-first-architecture.excalidraw`（及 svg） | 已完成 |
+| P0.3 | 现有测试基线记录（`cargo test --workspace`、`python -m unittest discover -s tests/python`） | 待 CodeBuddy 验证 |
+
+退出条件：文档与图入库；基线测试结果记录到追溯台账。
+
+### P1 Python 开发体验（最高优先级）
+
+| 任务 | 内容 | 主要改动 | 验收测试 |
+| --- | --- | --- | --- |
+| P1.1 | `@tool` 装饰器/`tool()` 辅助：从函数推断 `import_path`、描述、schema、默认 `import_roots`；支持显式覆盖；保留 `PythonTool.from_function` | `python/r_runtime/tools.py`、`__init__.py`、README | `tests/python/test_tools_decorator.py`：模块级函数、默认 root 推断、显式覆盖、闭包/局部函数明确报错 |
+| P1.2 | 懒加载沙箱探测与友好错误：Runtime 构造不创建/探测沙箱；首次执行沙箱工具时探测；区分 `WorkerFailedToStart`、工具异常、超时、取消，并给出排查提示 | `crates/runtime/src/lib.rs`、`crates/sandbox/src/lib.rs`、`python/r_runtime/runtime.py`、`errors.py` | Rust 单测 + Python 单测（mock `_native`）：无工具构造不触发 bwrap；缺失 bwrap 时给出可操作消息 |
+| P1.3 | PyO3 `abi3-py311` 切换，wheels 与 CI/文档同步 | `crates/runtime/Cargo.toml`、CI、README | `cargo test --workspace`；`maturin build --locked`；干净环境安装 smoke |
+
+退出条件：上述测试全绿；现有 Python API 测试无回归；README 以 Python 用户视角更新。
+
+### P2 工具来源抽象 + MCP client
+
+| 任务 | 内容 | 主要改动 | 验收测试 |
+| --- | --- | --- | --- |
+| P2.1 | 内部 `ToolSource` / `ToolCatalog` 抽象：现有 Python worker 迁移为一种 source，调度器、事件、Rust 校验保持 | `crates/tools`、`crates/core`、`crates/protocol` | 现有 tests 全绿；Rust 单测验证多 source 调度与顺序 |
+| P2.2 | 新增 `crates/mcp` client：initialize/capabilities、`tools/list` 分页缓存、`tools/call`、`tools/list_changed`、超时/取消、stdio 进程管理与重连、Streamable HTTP | `crates/mcp`、`crates/runtime` | 单测 + 测试用 stdio/HTTP fixture MCP server 集成测试 |
+| P2.3 | Python 配置 API：`McpServer(name, command, args, env, url, ...)`；工具命名空间与冲突校验；server/tool 级 allow/deny 与超时；每 turn 工具目录快照 | `python/r_runtime/*`、docs | Python 集成测试：挂载本地 MCP server 并完成 model→tool→model 闭环；server 崩溃/取消/超时行为正确 |
+
+退出条件：Python 用户能同时使用自定义 Python 工具和现成 MCP server 工具；MCP server 默认在沙箱外运行的信任边界已写入 `docs/security.md`。
+
+### P3 受信任宿主工具（兼容入口）
+
+| 任务 | 内容 | 主要改动 | 验收测试 |
+| --- | --- | --- | --- |
+| P3.1 | `HostTool(fn, ...)`：显式受信任标记，在宿主进程通过异步桥调用；支持闭包/async；输出上限、超时、取消；文档明确“未沙箱” | `python/r_runtime/*`、`crates/runtime/src/python_provider.rs` 或新桥 | Python 单测/集成：闭包可调用；超时/取消生效；未显式 trusted 时拒绝 |
+| P3.2 | 文档与安全说明更新：沙箱工具 vs 宿主工具的对比、何时使用 | `README.md`、`docs/security.md`、`docs/architecture.md` | 文档审查 |
+
+退出条件：Python 生态已有函数/闭包可低门槛接入，且不存在静默降级。
+
+### P4 Linux 沙箱加固与性能基线
+
+| 任务 | 内容 | 主要改动 | 验收测试 |
+| --- | --- | --- | --- |
+| P4.1 | 安全测试矩阵补齐：symlink 越权、写入白名单、取消/超时后派生进程回收、畸形协议帧、工具崩溃、namespace 不可用 fail-closed | `crates/sandbox`、tests | 真实 bwrap 集成测试全绿 |
+| P4.2 | 实测单次工具调用冷启动与完整工具延迟，记录到 `docs/performance.md` | sandbox benchmark、docs | CI release benchmark 输出记录 |
+
+退出条件：安全矩阵与性能数字可复现并写入文档。
+
+### P5 发布与文档
+
+| 任务 | 内容 | 主要改动 | 验收测试 |
+| --- | --- | --- | --- |
+| P5.1 | manylinux abi3 wheel 构建、干净环境安装、最小 demo 验证 | CI、pyproject、README | 无常驻源码/Rust 环境安装运行通过 |
+| P5.2 | 面向 Python 用户重写 README 与示例；`docs/architecture.md`、`docs/security.md` 同步 | 文档 | 文档审查 |
+
+退出条件：可发布版本安装即可用；所有需求 R1–R8 有对应测试与文档证据。
+
+## 5. 可追溯性
+
+### 5.1 需求 → 设计与任务 → 代码/测试
+
+| 需求 | 设计决策 | 阶段任务 | 代码位置 | 测试/证据 |
+| --- | --- | --- | --- | --- |
+| R1 | D1, D2, D3 | P1.1, P5.2 | `python/r_runtime/tools.py`, README | `tests/python/test_tools_decorator.py` |
+| R2 | D2, D9 | P1.1, P2.1 | `python/r_runtime/__init__.py` | `tests/python/test_public_types.py` |
+| R3 | D1, D4 | P0, P1.2, P2.1 | `crates/core`, `crates/model`, `crates/tools` | `cargo test --workspace` |
+| R4 | D5, D6 | P1.2, P2.1, P4.1 | `crates/sandbox` | 真实 bwrap 集成测试 + P4 矩阵 |
+| R5 | D4, D7, D8 | P2, P3 | `crates/tools`, `crates/mcp`, `python/r_runtime` | `tests/integration`, MCP fixture 测试 |
+| R6 | D5 | P1.2 | `crates/runtime`, `crates/sandbox`, `python/r_runtime/runtime.py` | Python 单测（mock `_native`）+ Rust 单测 |
+| R7 | D5, D8 | P1.2, P3.1 | `python/r_runtime/errors.py`, `crates/sandbox` | Rust 单测（错误分类）+ Python 单测 |
+| R8 | D9 | P1.3, P5.1 | `crates/runtime/Cargo.toml`, CI | `maturin build`, 干净环境安装测试 |
+
+### 5.2 追溯台账（每个任务完成后更新）
+
+| 任务 | 状态 | 提交 | 验证命令/结果 | 备注 |
+| --- | --- | --- | --- | --- |
+| P0.1 | 已完成 | 待提交 | 文档审查 | 本文件 |
+| P0.2 | 已完成 | 待提交 | 架构图文件审查 | `design/pic/python-first-architecture.excalidraw` |
+| P0.3 | 待验证 | - | `cargo test --workspace`；`PYTHONPATH=python python3 -m unittest discover -s tests/python -v` | CodeBuddy |
+| P1.1 | 未开始 | - | - | Codex 实现 / CodeBuddy 验证 |
+| P1.2 | 未开始 | - | - | Codex 实现 / CodeBuddy 验证 |
+| P1.3 | 未开始 | - | - | Codex 实现 / CodeBuddy 验证 |
+| P2.1 | 未开始 | - | - | - |
+| P2.2 | 未开始 | - | - | - |
+| P2.3 | 未开始 | - | - | - |
+| P3.1 | 未开始 | - | - | - |
+| P3.2 | 未开始 | - | - | - |
+| P4.1 | 未开始 | - | - | - |
+| P4.2 | 未开始 | - | - | - |
+| P5.1 | 未开始 | - | - | - |
+| P5.2 | 未开始 | - | - | - |
+
+### 5.3 协作与提交约定
+
+- 每个提交信息的首行使用任务编号：`P1.2: ...`，并在正文说明对应需求 ID。
+- Codex 负责实现任务并更新台账的“提交/备注”列；CodeBuddy 负责依据本方案编写/运行验收测试并在报告中标注任务编号；Claude 审核 diff、追溯完整性和阶段门禁。
+- 阶段门禁：任务测试未通过或现有回归未消除时，不进入下一阶段。
+- 变更设计决策时，先更新本文件版本与日期，再更新架构图和相关代码。
+
+## 6. 风险与缓解
+
+| 风险 | 缓解 |
+| --- | --- |
+| `@tool` 自动推断 import root 在安装包/单文件脚本下不一致 | 以 `inspect.getsourcefile` / 模块 `__file__` 推断，提供显式 `import_roots=` 覆盖；测试覆盖两种布局 |
+| 懒加载沙箱探测导致首次调用延迟 | 只探测一次并缓存；提供显式 `Runtime.check_sandbox()`（或等价）便于启动时预热 |
+| MCP 协议版本/传输差异 | 固定 client 协议版本握手，先支持 stdio + Streamable HTTP，测试 fixture 覆盖；未知能力拒绝而非猜测 |
+| MCP server 不受沙箱隔离的误解 | 文档和安全说明显著标注；配置 API 命名与日志事件体现来源 |
+| 宿主工具被误当作沙箱工具 | 类型分离（`HostTool` vs `PythonTool`）+ 必须显式 trusted + 安全文档对比表 |
+| abi3 切换引入 PyO3 功能限制 | 现有代码为高层封装；切换后跑完整 Python/Rust/集成测试 |
