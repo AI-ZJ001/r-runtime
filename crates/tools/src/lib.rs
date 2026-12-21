@@ -267,6 +267,7 @@ async fn drain_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     fn spec() -> PythonToolSpec {
         PythonToolSpec {
@@ -283,6 +284,85 @@ mod tests {
             sandbox: Default::default(),
             parallel_safe: false,
         }
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        events: Mutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for Recorder {
+        async fn execute(
+            &self,
+            _tool: PythonToolSpec,
+            call: ToolCall,
+            _cancellation: CancellationToken,
+        ) -> Result<Value, ToolError> {
+            self.events.lock().unwrap().push((call.id.clone(), true));
+            // Let the second call finish first to exercise result ordering.
+            let delay = if call.id == "0" { 40 } else { 10 };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            self.events.lock().unwrap().push((call.id.clone(), false));
+            Ok(Value::String(call.id))
+        }
+    }
+
+    async fn record_batch(names: &[&str]) -> Vec<(String, bool)> {
+        let registry = ToolRegistry::new(vec![
+            PythonToolSpec {
+                parallel_safe: true,
+                ..spec()
+            },
+            PythonToolSpec {
+                name: "serial".into(),
+                ..spec()
+            },
+        ])
+        .unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let scheduler = ToolScheduler::new(registry, recorder.clone(), 2).unwrap();
+        let calls = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ToolCall {
+                id: i.to_string(),
+                name: (*name).into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            })
+            .collect();
+        let results = scheduler
+            .execute_batch(calls, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(results.len(), names.len());
+        for (i, (call, result)) in results.into_iter().enumerate() {
+            assert_eq!(call.id, i.to_string());
+            assert_eq!(result.unwrap(), call.id);
+        }
+        recorder.events.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn parallel_calls_overlap_up_to_the_concurrency_limit() {
+        let events = record_batch(&["read_text"; 6]).await;
+        let mut active = 0;
+        let mut peak = 0;
+        for (_, started) in events {
+            active += if started { 1 } else { -1 };
+            peak = peak.max(active);
+        }
+        assert_eq!(peak, 2);
+        assert_eq!(active, 0);
+    }
+
+    #[tokio::test]
+    async fn serial_call_separates_parallel_groups() {
+        let events =
+            record_batch(&["read_text", "read_text", "serial", "read_text", "read_text"]).await;
+        assert!(events[..4].iter().all(|(id, _)| id == "0" || id == "1"));
+        assert_eq!(events[4..6], [("2".into(), true), ("2".into(), false)]);
+        assert!(events[6..].iter().all(|(id, _)| id == "3" || id == "4"));
     }
 
     #[test]

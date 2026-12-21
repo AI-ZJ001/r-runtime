@@ -84,6 +84,15 @@ bubblewrap 环境下的集成测试验证隔离效果。
 2. 在正式发布前冻结 `python/r_runtime/__init__.py` 导出的公开类型集合，后续变更需要走明确的
    兼容性评估，不能随意增删。
 
+## 阶段 G：架构增强（第一版发布后的迭代方向）
+
+1. **工具并发调度验证（已完成）**。`ToolScheduler::execute_batch` 此前已通过
+   `Semaphore` 和 `JoinSet` 并发执行同一批次中连续标记为 `parallel_safe` 的调用。
+   本阶段补充测试，验证调用实际重叠、并发上限、串行调用前后互不重叠，以及结果按请求顺序返回。
+   Linux 集成测试通过真实 bubblewrap 同时启动三个 Python worker，核对返回值、批次耗时和
+   子进程回收情况。保留 `parallel_safe=False` 默认值，因为未声明写目录也可能依赖其他调用
+   的输出。对读取稳定输入等相互独立的工具，作者可显式设置 `parallel_safe=True`。
+
 ## 建议执行顺序
 
 A → B → C 并行于 B，D、E、F 在 A/B/C 完成后再排期。A 是阻塞发布的硬性问题，必须先做；B 是

@@ -961,6 +961,108 @@ def crash(path):
     }
 
     #[tokio::test]
+    async fn parallel_workers_overlap_and_are_reaped() {
+        use r_runtime_tools::{ToolRegistry, ToolScheduler};
+        use std::{
+            fs,
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+        use tokio::time::{sleep, timeout};
+
+        let package = tempfile::tempdir().unwrap();
+        let input = tempfile::tempdir().unwrap();
+        let ready = tempfile::tempdir().unwrap();
+        fs::write(
+            package.path().join("runtime_fixture.py"),
+            r#"
+from pathlib import Path
+import time
+
+def read_text(path):
+    source = Path(path)
+    Path(source.name).touch()
+    while not Path("go").exists():
+        time.sleep(0.01)
+    time.sleep(float(Path("go").read_text()))
+    return source.read_text()
+"#,
+        )
+        .unwrap();
+        let mut tool = spec(package.path(), input.path());
+        tool.parallel_safe = true;
+        tool.sandbox
+            .write_roots
+            .push(ready.path().to_string_lossy().into_owned());
+        let registry = ToolRegistry::new(vec![tool]).unwrap();
+        let executor = SandboxedPythonExecutor::new(python_config().unwrap()).unwrap();
+        let scheduler = ToolScheduler::new(registry, Arc::new(executor), 3).unwrap();
+        let calls = (0..3)
+            .map(|i| {
+                let id = i.to_string();
+                let path = input.path().join(&id);
+                fs::write(&path, &id).unwrap();
+                ToolCall {
+                    id,
+                    arguments: serde_json::json!({"path": path}).to_string(),
+                    ..call()
+                }
+            })
+            .collect();
+
+        let start = Instant::now();
+        let observe = async {
+            while !(0..3).all(|i| ready.path().join(i.to_string()).exists()) {
+                sleep(Duration::from_millis(10)).await;
+            }
+            // This current-thread runtime owns only our bwrap children. Track host PIDs
+            // through their namespace helpers down to the Python workers.
+            let children = fs::read_to_string("/proc/thread-self/children").unwrap();
+            let mut pids: Vec<_> = children.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(pids.len(), 3);
+            let mut index = 0;
+            while index < pids.len() {
+                let pid = &pids[index];
+                let children =
+                    fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+                pids.extend(children.split_whitespace().map(str::to_owned));
+                index += 1;
+            }
+            assert!(pids.len() >= 6);
+            // Allow slower CI hosts as much time for startup as one simulated call.
+            let delay = start.elapsed().max(Duration::from_millis(300));
+            fs::write(ready.path().join("delay"), delay.as_secs_f64().to_string()).unwrap();
+            fs::rename(ready.path().join("delay"), ready.path().join("go")).unwrap();
+            (pids, delay)
+        };
+        let (results, (pids, delay)) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                scheduler.execute_batch(calls, CancellationToken::new()),
+                observe
+            )
+        })
+        .await
+        .expect("all three sandbox workers must start together");
+        let elapsed = start.elapsed();
+        let results = results.unwrap();
+        assert_eq!(results.len(), 3);
+        for (i, (call, result)) in results.into_iter().enumerate() {
+            assert_eq!(call.id, i.to_string());
+            assert_eq!(result.unwrap(), call.id);
+        }
+        for pid in pids {
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).try_exists().unwrap(),
+                "unreaped PID {pid}"
+            );
+        }
+        assert!(
+            elapsed < 3 * delay,
+            "batch took {elapsed:?} for three {delay:?} calls"
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "release-mode latency measurement on a namespace-enabled runner"]
     async fn sandbox_latency() {
         use r_runtime_tools::{ToolRegistry, ToolScheduler};

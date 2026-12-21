@@ -37,6 +37,13 @@ class SandboxPolicy:
 
 @dataclass(frozen=True)
 class PythonTool:
+    """Register a sandboxed Python callable.
+
+    Calls run serially within a batch by default. Set parallel_safe=True
+    for independent calls, such as reads of stable files. Keep it False
+    when calls share outputs or depend on earlier calls in the batch.
+    """
+
     name: str
     import_path: str
     description: str

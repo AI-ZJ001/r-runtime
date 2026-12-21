@@ -58,6 +58,7 @@ runtime = Runtime(
                 "additionalProperties": False,
             },
             sandbox=SandboxPolicy(read_roots=(str(workspace),)),
+            parallel_safe=True,
         ),
     ]
 )
@@ -77,6 +78,21 @@ def read_text(path: str) -> str:
 The worker's current directory is the first writable root, or the first read-only root when no writable root is configured. In the example that is the `workspace` directory, so `path="report.txt"` resolves inside that root.
 
 `runtime.stream(prompt)` yields `RuntimeEvent` objects. Python callables must be top-level importable functions. The worker can read system libraries, whole Python prefixes, tool source and declared data roots. Use `write_roots` for persistent outputs. Worker network access is disabled.
+
+## Concurrent tool calls
+
+`PythonTool` defaults to `parallel_safe=False`. The example opts in because
+it assumes the input files stay unchanged during the batch. Set
+`parallel_safe=True` only when calls can safely overlap, including repeated
+calls to the same tool. Keep tools serial if they share output files, read
+another call's output, or depend on execution order. Empty `write_roots`
+alone cannot guarantee stable inputs.
+
+Within a batch, adjacent opted-in calls may overlap. The runtime limits
+concurrency to four calls by default (`Runtime(max_concurrency=4)`).
+A serial call waits for earlier
+calls to finish and blocks later calls until it returns. Results reach the
+model in request order. Separate runs can still overlap.
 
 ## Security scope
 
