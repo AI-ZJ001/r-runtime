@@ -22,6 +22,7 @@ def fixture_function(source: str, name: str | None = None, module: str = "fixtur
 class PublicApiTests(unittest.TestCase):
     def test_frozen_exports(self):
         expected = {
+            "HostTool",
             "McpServer", "ModelAdapter", "ModelError", "ModelEvent", "ModelRequest",
             "PythonTool", "RRuntimeError", "RunResult", "Runtime", "RuntimeEvent",
             "SandboxError", "SandboxPolicy", "ToolError", "ToolRegistrationError",

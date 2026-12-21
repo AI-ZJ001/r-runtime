@@ -1,6 +1,8 @@
 import inspect
+import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
+from functools import partial
 from pathlib import Path
 from types import NoneType, UnionType
 from typing import Any, Self, Union, get_args, get_origin, get_type_hints, overload
@@ -22,6 +24,82 @@ def _parameter_schema(name: str, annotation: Any) -> dict[str, Any]:
         inner = args[0] if args[1] is NoneType else args[1]
         return {"anyOf": [_parameter_schema(name, inner), {"type": "null"}]}
     raise ToolRegistrationError(f"unsupported annotation for parameter {name!r}: {annotation!r}")
+
+
+def _infer_schema(fn: Callable[..., Any]) -> dict[str, Any]:
+    try:
+        target = fn.func if isinstance(fn, partial) else fn
+        if not inspect.isroutine(target):
+            target = target.__call__
+        hints = get_type_hints(target, include_extras=True)
+        parameters = inspect.signature(fn).parameters
+    except Exception as exc:
+        raise ToolRegistrationError(
+            f"cannot resolve annotations for {getattr(fn, '__qualname__', type(fn).__name__)}: {exc}"
+        ) from exc
+
+    properties = {}
+    required = []
+    for key, param in parameters.items():
+        if param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+            raise ToolRegistrationError(f"unsupported parameter {key!r}: {param.kind.description}")
+        if key not in hints:
+            raise ToolRegistrationError(f"missing type annotation for parameter {key!r}")
+        properties[key] = _parameter_schema(key, hints[key])
+        if param.default is param.empty and NoneType not in get_args(hints[key]):
+            required.append(key)
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": False,
+    }
+
+
+@dataclass(frozen=True)
+class HostTool:
+    """Explicitly trusted callback running unsandboxed in the host Python process."""
+
+    fn: Callable[..., Any] = field(repr=False)
+    _: KW_ONLY
+    trusted: bool = False
+    name: str | None = None
+    description: str | None = None
+    input_schema: dict[str, Any] | None = None
+    timeout_ms: int = 30_000
+    output_limit_bytes: int = 4 * 1024 * 1024
+    parallel_safe: bool = False
+
+    def __post_init__(self) -> None:
+        self._check_trust()
+        if not callable(self.fn):
+            raise ToolRegistrationError("HostTool requires a callable")
+        target = self.fn.func if isinstance(self.fn, partial) else self.fn
+        if self.name is None:
+            object.__setattr__(self, "name", getattr(target, "__name__", type(target).__name__))
+        if not isinstance(self.name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", self.name):
+            raise ToolRegistrationError("provide a HostTool name matching [A-Za-z0-9_-]{1,128}")
+        if self.description is None:
+            summary = (inspect.getdoc(target) or "").partition("\n")[0]
+            object.__setattr__(self, "description", summary)
+        if not isinstance(self.description, str):
+            raise ToolRegistrationError("description must be a string")
+        if self.input_schema is None:
+            object.__setattr__(self, "input_schema", _infer_schema(self.fn))
+        if not isinstance(self.input_schema, dict):
+            raise ToolRegistrationError("input_schema must be a JSON schema object")
+        if type(self.timeout_ms) is not int or not 1 <= self.timeout_ms <= 600_000:
+            raise ValueError("timeout_ms must be between 1 and 600000")
+        if type(self.output_limit_bytes) is not int or not 1 <= self.output_limit_bytes <= 16 * 1024**2:
+            raise ValueError("output_limit_bytes must be between 1 and 16777216")
+        if type(self.parallel_safe) is not bool:
+            raise ValueError("parallel_safe must be a bool")
+
+    def _check_trust(self) -> None:
+        if self.trusted is not True:
+            raise ToolRegistrationError(
+                "HostTool requires trusted=True because it runs unsandboxed in the host Python process"
+            )
 
 
 @dataclass(frozen=True)
@@ -101,25 +179,7 @@ class PythonTool:
             raise ToolRegistrationError(
                 "expected a module-level function in an importable module outside __main__"
             )
-        try:
-            hints = get_type_hints(fn, include_extras=True)
-            parameters = inspect.signature(fn).parameters
-        except Exception as exc:
-            raise ToolRegistrationError(
-                f"cannot resolve annotations for {fn.__qualname__}: {exc}"
-            ) from exc
-
-        properties = {}
-        required = []
-        for key, param in parameters.items():
-            if param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
-                raise ToolRegistrationError(f"unsupported parameter {key!r}: {param.kind.description}")
-            if key not in hints:
-                raise ToolRegistrationError(f"missing type annotation for parameter {key!r}")
-            properties[key] = _parameter_schema(key, hints[key])
-            if param.default is param.empty and NoneType not in get_args(hints[key]):
-                required.append(key)
-
+        schema = _infer_schema(fn)
         if import_roots is None:
             source = fn.__globals__.get("__file__") or inspect.getsourcefile(fn)
             if not source or not Path(source).is_file():
@@ -132,12 +192,7 @@ class PythonTool:
             name=fn.__name__ if name is None else name,
             import_path=f"{fn.__module__}:{fn.__qualname__}",
             description=(inspect.getdoc(fn) or "").partition("\n")[0],
-            input_schema={
-                "type": "object",
-                "properties": properties,
-                "required": required,
-                "additionalProperties": False,
-            },
+            input_schema=schema,
             import_roots=import_roots,
             sandbox=sandbox,
             parallel_safe=parallel_safe,

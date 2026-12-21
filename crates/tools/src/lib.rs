@@ -222,6 +222,8 @@ impl ToolCatalog {
 pub type CallResult = (ToolCall, Result<Value, ToolError>);
 pub type TimedCallResult = (ToolCall, Result<Value, ToolError>, u64);
 
+// Clones share sources and the runtime-wide concurrency budget.
+#[derive(Clone)]
 pub struct ToolScheduler {
     sources: Vec<Arc<dyn ToolSource>>,
     permits: Arc<Semaphore>,

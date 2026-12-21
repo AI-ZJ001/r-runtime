@@ -13,7 +13,7 @@ use r_runtime_model::{
 use r_runtime_protocol::{PythonToolSpec, RuntimeConfig, RuntimeEvent};
 use r_runtime_sandbox::{SandboxConfig, SandboxedPythonExecutor};
 use r_runtime_tools::{ToolRegistry, ToolScheduler};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 fn init_tracing() {
@@ -32,9 +32,8 @@ fn init_tracing() {
     }
 }
 
+mod host;
 mod python_provider;
-
-type NativeRuntime = AgentRuntime;
 
 #[derive(FromPyObject)]
 enum Provider {
@@ -58,14 +57,33 @@ fn native_provider(name: &str, model: &str) -> PyResult<Arc<dyn ModelProvider>> 
 
 #[pyclass(name = "NativeRuntime", module = "r_runtime._native")]
 struct PyNativeRuntime {
-    inner: Arc<NativeRuntime>,
+    provider: Arc<dyn ModelProvider>,
+    scheduler: ToolScheduler,
+    config: RuntimeConfig,
+    hosts: Vec<Arc<host::HostTool>>,
+    host_slots: Arc<Semaphore>,
     executor: Arc<SandboxedPythonExecutor>,
+}
+
+impl PyNativeRuntime {
+    fn for_run(&self, locals: &pyo3_async_runtimes::TaskLocals) -> AgentRuntime {
+        let mut scheduler = self.scheduler.clone();
+        for host in &self.hosts {
+            scheduler.add_source(Arc::new(host::HostSource {
+                host: host.clone(),
+                locals: locals.clone(),
+                slots: self.host_slots.clone(),
+            }));
+        }
+        AgentRuntime::new(self.provider.clone(), scheduler, self.config.clone())
+    }
 }
 
 #[pymethods]
 impl PyNativeRuntime {
     #[new]
-    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider=Provider::Single("deepseek".into()), *, mcp_servers_json="[]"))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider=Provider::Single("deepseek".into()), *, mcp_servers_json="[]", host_tools=None))]
     fn new(
         config_json: &str,
         tools_json: &str,
@@ -74,6 +92,7 @@ impl PyNativeRuntime {
         model_adapter: Option<Py<PyAny>>,
         provider: Provider,
         mcp_servers_json: &str,
+        host_tools: Option<Vec<host::Registration>>,
     ) -> PyResult<Self> {
         init_tracing();
         let config: RuntimeConfig = serde_json::from_str(config_json)
@@ -127,8 +146,17 @@ impl PyNativeRuntime {
                 McpClient::new(config).map_err(|err| PyValueError::new_err(err.to_string()))?;
             scheduler.add_source(Arc::new(client));
         }
+        let hosts = host_tools
+            .unwrap_or_default()
+            .into_iter()
+            .map(host::HostTool::new)
+            .collect::<PyResult<_>>()?;
         Ok(Self {
-            inner: Arc::new(AgentRuntime::new(provider, scheduler, config)),
+            provider,
+            scheduler,
+            hosts,
+            host_slots: Arc::new(Semaphore::new(config.max_concurrency)),
+            config,
             executor,
         })
     }
@@ -150,8 +178,9 @@ impl PyNativeRuntime {
         prompt: Option<String>,
         resume_from: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let runtime = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+        let runtime = self.for_run(&locals);
+        pyo3_async_runtimes::tokio::future_into_py_with_locals(py, locals, async move {
             let (sender, mut receiver) = mpsc::channel::<RuntimeEvent>(32);
             let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
             let cancellation = CancellationToken::new();
@@ -189,9 +218,9 @@ impl PyNativeRuntime {
         let (sender, receiver) = mpsc::channel::<RuntimeEvent>(32);
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
-        let runtime = Arc::clone(&self.inner);
         // A spawned stream needs the caller's asyncio loop for Python adapters.
         let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+        let runtime = self.for_run(&locals);
         pyo3_async_runtimes::tokio::get_runtime().spawn(pyo3_async_runtimes::tokio::scope(
             locals,
             async move {

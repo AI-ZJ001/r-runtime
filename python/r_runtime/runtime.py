@@ -9,8 +9,8 @@ from typing import AsyncIterator, Iterable
 
 from .events import RunResult, RuntimeEvent
 from .errors import SandboxError
-from ._bridge import PythonModelBridge
-from .tools import PythonTool
+from ._bridge import HostBridge, PythonModelBridge
+from .tools import HostTool, PythonTool
 from .mcp import McpServer, _mounts
 
 
@@ -20,7 +20,7 @@ class Runtime:
     def __init__(
         self,
         *,
-        tools: Iterable[PythonTool] = (),
+        tools: Iterable[PythonTool | HostTool] = (),
         mcp_servers: Iterable[McpServer] = (),
         allow_mcp_servers: Iterable[str] | None = None,
         deny_mcp_servers: Iterable[str] = (),
@@ -86,6 +86,15 @@ class Runtime:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        sandboxed = []
+        hosts = []
+        for tool in tools:
+            if isinstance(tool, HostTool):
+                hosts.append(HostBridge(tool))
+            elif isinstance(tool, PythonTool):
+                sandboxed.append(tool)
+            else:
+                raise TypeError("tools must contain PythonTool or explicitly trusted HostTool objects")
         tool_specs = [
             {
                 "name": tool.name,
@@ -100,7 +109,7 @@ class Runtime:
                 },
                 "parallel_safe": tool.parallel_safe,
             }
-            for tool in tools
+            for tool in sandboxed
         ]
         paths = sysconfig.get_paths()
         python_roots = {
@@ -126,6 +135,7 @@ class Runtime:
             model_adapter,
             provider,
             **({"mcp_servers_json": json.dumps(mounts)} if mounts else {}),
+            **({"host_tools": hosts} if hosts else {}),
         )
 
     async def check_sandbox(self) -> None:
