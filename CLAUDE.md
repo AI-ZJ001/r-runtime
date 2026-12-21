@@ -53,11 +53,11 @@ cargo fmt --all -- --check
 cargo clippy --workspace
 ```
 
-No CI is configured on `main` yet (the next-phase plan adds it — see below).
+CI is configured in `.github/workflows/linux.yml`: Rust/Python/sandbox tests, the `cp311-abi3` wheel build, clean Python 3.11/3.14 install checks, and a self-hosted release benchmark step.
 
 ## Architecture
 
-Six Rust crates (workspace members) plus one Python package:
+Seven Rust crates (workspace members) plus one Python package:
 
 - **`crates/protocol`** — wire/config types shared everywhere: `PythonToolSpec`, `SandboxPolicy`,
   `NetworkPolicy`, `RuntimeConfig`, `RuntimeEvent`, `RunResult`. Changing a type here ripples into
@@ -65,8 +65,11 @@ Six Rust crates (workspace members) plus one Python package:
 - **`crates/model`** — `ModelProvider` trait + the native `DeepSeekProvider` (SSE streaming,
   `ModelEvent`). `MockModelProvider` exists for tests. This is the extension point for adding
   another native (non-DeepSeek) provider without leaking provider-specific types into `core`.
-- **`crates/tools`** — `ToolRegistry` (name → `PythonToolSpec` + executor) and `ToolScheduler<E>`,
-  generic over any `ToolExecutor` (production uses the sandbox; tests can swap in a fake).
+- **`crates/tools`** — `ToolSource`/`ToolCatalog` (Python worker, MCP, HostTool sources) and
+  `ToolScheduler` with per-turn catalog snapshots, ordering, concurrency, timeout and cancellation.
+- **`crates/mcp`** — MCP client over stdio and Streamable HTTP: initialize/capabilities,
+  `tools/list` pagination/cache, `tools/call`, `tools/list_changed`, timeouts, cancellation and
+  reconnect. MCP servers are trusted and run unsandboxed by default (see `docs/security.md`).
 - **`crates/sandbox`** — `SandboxedPythonExecutor`, the only `ToolExecutor` impl that matters in
   production. Builds the `bwrap` invocation (FD-based read-only/write mounts, resource limits via
   `setrlimit`) and drives `python/r_runtime/_worker.py` as a one-shot subprocess per tool call.
@@ -79,6 +82,7 @@ Six Rust crates (workspace members) plus one Python package:
 - **`crates/runtime`** — the PyO3 boundary (`_native` cdylib): `PyNativeRuntime`, `PyRunStream`,
   and `PythonModelProvider` (lets a Python-side `ModelAdapter` act as a `ModelProvider`, for
   providers not yet ported to native Rust — extra GIL/asyncio overhead vs. a native provider).
+  Also hosts the explicit-trust `HostTool` callback bridge (runs unsandboxed in the host process).
 - **`python/r_runtime/`** — the public package. `__init__.py` is the frozen public surface:
   `Runtime`, `PythonTool`, `SandboxPolicy`, `ModelAdapter`, `ModelEvent`, `ModelRequest`,
   `RuntimeEvent`, `RunResult`, and the error types. `_worker.py` and `_bridge.py` are private
