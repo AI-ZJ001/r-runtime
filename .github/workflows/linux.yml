@@ -11,6 +11,8 @@ jobs:
       - name: Require working namespaces
         run: bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-net --ro-bind / / -- /usr/bin/true
       - run: cargo test --locked --workspace
+      - name: Measure sandbox startup and full tool latency
+        run: cargo test --locked --release -p r-runtime-sandbox sandbox_latency -- --ignored --nocapture
       - run: PYTHONPATH=python python3 -m unittest discover -s tests/python -v
 
   wheel:

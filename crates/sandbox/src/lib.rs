@@ -961,6 +961,49 @@ def crash(path):
     }
 
     #[tokio::test]
+    #[ignore = "release-mode latency measurement on a namespace-enabled runner"]
+    async fn sandbox_latency() {
+        use r_runtime_tools::{ToolRegistry, ToolScheduler};
+        use std::{fs, sync::Arc, time::Instant};
+
+        let package = tempfile::tempdir().unwrap();
+        let input = tempfile::tempdir().unwrap();
+        fs::write(input.path().join("file"), "hello").unwrap();
+        fs::write(
+            package.path().join("runtime_fixture.py"),
+            "from pathlib import Path\ndef read_text(path): return Path(path).read_text()\n",
+        )
+        .unwrap();
+        // Keep the launch plan and scheduler identical, but skip worker and tool imports.
+        fs::write(package.path().join("startup.py"),
+            "import sys\nsys.stdin.buffer.read()\nprint('{\"protocol_version\":1,\"tool_call_id\":\"call\",\"ok\":true,\"value\":\"hello\"}')\n").unwrap();
+        for module in ["startup", "r_runtime._worker"] {
+            let mut config = python_config().unwrap();
+            config.worker_module = module.into();
+            let executor = SandboxedPythonExecutor::new(config).unwrap();
+            let registry = ToolRegistry::new(vec![spec(package.path(), input.path())]).unwrap();
+            let scheduler = ToolScheduler::new(registry, Arc::new(executor), 1).unwrap();
+            let mut samples = Vec::new();
+            for i in 0..105 {
+                let batch = vec![call()];
+                let token = CancellationToken::new();
+                let start = Instant::now();
+                let mut results = scheduler.execute_batch(batch, token).await.unwrap();
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(results.pop().unwrap().1.unwrap(), "hello");
+                if i >= 5 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "{module} n=100 p50={:.2} ms p95={:.2} ms",
+                samples[49], samples[94]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn worker_reads_only_an_explicitly_bound_directory() {
         let temp = tempfile::tempdir().unwrap();
         let package = temp.path().join("package");
