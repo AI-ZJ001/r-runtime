@@ -6,6 +6,7 @@ use pyo3::{
     prelude::*,
 };
 use r_runtime_core::{AgentRuntime, RunCheckpoint};
+use r_runtime_mcp::{McpClient, McpServer};
 use r_runtime_model::{
     DeepSeekProvider, FallbackModelProvider, FallbackTarget, ModelProvider, OpenAIProvider,
 };
@@ -64,7 +65,7 @@ struct PyNativeRuntime {
 #[pymethods]
 impl PyNativeRuntime {
     #[new]
-    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider=Provider::Single("deepseek".into())))]
+    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider=Provider::Single("deepseek".into()), *, mcp_servers_json="[]"))]
     fn new(
         config_json: &str,
         tools_json: &str,
@@ -72,6 +73,7 @@ impl PyNativeRuntime {
         python_roots_json: &str,
         model_adapter: Option<Py<PyAny>>,
         provider: Provider,
+        mcp_servers_json: &str,
     ) -> PyResult<Self> {
         init_tracing();
         let config: RuntimeConfig = serde_json::from_str(config_json)
@@ -112,8 +114,19 @@ impl PyNativeRuntime {
             SandboxedPythonExecutor::new(SandboxConfig::new(python_executable, python_roots))
                 .map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
         );
-        let scheduler = ToolScheduler::new(registry, executor.clone(), config.max_concurrency)
+        let mut scheduler = ToolScheduler::new(registry, executor.clone(), config.max_concurrency)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let servers: Vec<McpServer> = serde_json::from_str(mcp_servers_json)
+            .map_err(|_| PyValueError::new_err("invalid MCP configuration"))?;
+        let mut names = std::collections::HashSet::new();
+        for config in servers {
+            if !names.insert(config.name.clone()) {
+                return Err(PyValueError::new_err("duplicate MCP server name"));
+            }
+            let client =
+                McpClient::new(config).map_err(|err| PyValueError::new_err(err.to_string()))?;
+            scheduler.add_source(Arc::new(client));
+        }
         Ok(Self {
             inner: Arc::new(AgentRuntime::new(provider, scheduler, config)),
             executor,

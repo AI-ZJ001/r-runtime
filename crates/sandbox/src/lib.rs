@@ -712,6 +712,10 @@ fn seccomp_program(network: NetworkPolicy) -> Option<seccompiler::BpfProgram> {
     use std::collections::BTreeMap;
     use std::convert::TryInto;
 
+    // libc syscall numbers use c_long, while seccompiler keys are always i64.
+    fn syscall_number(nr: impl Into<i64>) -> i64 {
+        nr.into()
+    }
     let blocked = [
         libc::SYS_mount,
         libc::SYS_umount2,
@@ -730,7 +734,7 @@ fn seccomp_program(network: NetworkPolicy) -> Option<seccompiler::BpfProgram> {
     ];
     let mut rules = blocked
         .into_iter()
-        .map(|nr| (nr as i64, vec![]))
+        .map(|nr| (syscall_number(nr), vec![]))
         .collect::<BTreeMap<_, _>>();
     let socket_families: &[i32] = match network {
         NetworkPolicy::Deny => &[libc::AF_INET, libc::AF_INET6, libc::AF_PACKET],
@@ -748,7 +752,7 @@ fn seccomp_program(network: NetworkPolicy) -> Option<seccompiler::BpfProgram> {
         })
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
-    rules.insert(libc::SYS_socket as i64, socket_rules);
+    rules.insert(syscall_number(libc::SYS_socket), socket_rules);
     SeccompFilter::new(
         rules,
         SeccompAction::Allow,

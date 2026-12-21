@@ -5,7 +5,7 @@ Rust-owned Agent Runtime with a Python API. The first prototype runs its Agent L
 See [architecture and public API](docs/architecture.md), [sandbox guarantees](docs/security.md)
 and [latency measurement](docs/performance.md). Install a compatible wheel with
 `python -m pip install ./path/to/package.whl`. Install Linux bubblewrap
-separately to run sandboxed tools. Model-only runs work without it.
+separately to run sandboxed tools. Model-only and MCP-only runs work without it.
 
 ## Define a Python tool
 
@@ -39,6 +39,39 @@ functions outside `__main__`. For a local package, set `import_roots` to a
 tuple containing the absolute directory **above** the package if it is
 outside the worker's Python installation. Import only trusted modules.
 Registration and annotation resolution run on the host.
+
+## Mount MCP tools
+
+**MCP servers run outside the Python sandbox.** Only mount trusted commands
+and endpoints. A local server runs with your host account's permissions.
+See [the MCP security boundary](docs/security.md#mcp-servers).
+
+For example, with a trusted server executable installed at the path below,
+you can combine its `search.docs` tool with the Python tool above.
+
+```python
+import asyncio
+from my_tools import add
+from r_runtime import McpServer, Runtime
+
+docs = McpServer(
+    "docs",
+    command="/opt/bin/docs-server",
+    args=("--stdio",),
+    allow_tools=("search.docs",),
+    timeout_ms=10_000,
+)
+runtime = Runtime(tools=[add], mcp_servers=[docs])
+print(asyncio.run(runtime.run("Use the docs search to find the installation guide.")).text)
+```
+
+For Streamable HTTP use `McpServer("docs", url="https://example.org/mcp")`.
+The model sees `mcp__docs__search_docs`. Specify original names in
+`allow_tools`, `deny_tools` and `tool_timeouts_ms={"search.docs": 5000}`.
+At runtime construction, `allow_mcp_servers` and `deny_mcp_servers` filter
+servers by name before any connection or process launch. Both levels use
+exact matches, with deny taking precedence. Omitting an allow list allows
+all, and an empty allow list allows none. See [discovery and call behavior](docs/architecture.md#mcp-tool-discovery).
 
 ## Development setup
 

@@ -1,4 +1,4 @@
-# Security boundaries for Python tools
+# Security boundaries for tools
 
 Treat model arguments and tool output as untrusted. The trusted host includes
 your Python application, any model adapter, the runtime, its dependencies,
@@ -6,6 +6,33 @@ bubblewrap and the Linux kernel. Only the tool worker and its descendants
 run inside the sandbox. A model can request a registered tool with any
 schema-valid arguments. Keep grants small and validate business rules inside
 the tool. Anything a tool can read may reach the model in its result.
+
+## MCP servers
+
+**MCP servers are unsandboxed by default.** Rust runs the client in the
+host process. A stdio command runs as a child with the host user's file,
+process and network permissions, including access to the working directory.
+A Streamable HTTP server runs under its operator's permissions. Neither
+transport applies `SandboxPolicy`, bubblewrap, seccomp or worker resource
+limits. Use only trusted servers. Run them under separate OS accounts or
+external isolation if you need a stronger boundary.
+
+A stdio command starts directly without a shell. Use an absolute executable
+path. It receives a minimal `PATH=/usr/local/bin:/usr/bin:/bin` and explicit
+`env` entries, which may override PATH. Avoid credentials in arguments,
+URLs and environment variables. The client discards child stderr and
+redacts remote error text. Successful content, tool descriptions and schemas
+can reach the model. Treat them as untrusted, including instructions in tool
+output. HTTP sends arguments to the configured endpoint. Use HTTPS outside
+local testing. Redirects are disabled.
+
+Server filters prevent excluded servers from starting. Tool filters restrict
+which names can be discovered and called, but a mounted server can perform
+arbitrary work when started. Its state can persist across turns and runs
+on the same runtime. Use a separate runtime per trust domain. A timeout or
+cancellation stops local waiting and terminates the direct stdio child. HTTP
+cancellation is best effort. Descendants and remote work can continue and
+side effects may already have occurred.
 
 ## What the worker can access
 

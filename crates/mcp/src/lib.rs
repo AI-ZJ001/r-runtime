@@ -39,6 +39,16 @@ pub struct McpServer {
     pub tool_timeouts_ms: HashMap<String, u64>,
 }
 
+impl McpServer {
+    fn allows(&self, name: &str) -> bool {
+        !self.deny_tools.contains(name)
+            && self
+                .allow_tools
+                .as_ref()
+                .is_none_or(|names| names.contains(name))
+    }
+}
+
 fn invalid(reason: &str) -> ToolError {
     ToolError::InvalidRegistration(reason.into())
 }
@@ -137,12 +147,18 @@ impl McpClient {
         if matches!(response, Ok(_) | Err(Failure::Remote)) {
             *slot = Some(session);
         }
-        let value = response?;
+        let mut value = response?;
         if !value["content"].is_array() || value.get("isError").is_some_and(|v| !v.is_boolean()) {
             return Err(Failure::Protocol);
         }
         if value["isError"] == true {
             return Err(Failure::Remote);
+        }
+        // Do not forward client-only metadata or server-specific envelope fields.
+        if let Some(fields) = value.as_object_mut() {
+            fields.retain(|key, _| {
+                matches!(key.as_str(), "content" | "structuredContent" | "isError")
+            });
         }
         Ok(value)
     }
@@ -166,6 +182,9 @@ impl ToolSource for McpClient {
         arguments: Value,
         cancellation: CancellationToken,
     ) -> Result<Value, ToolError> {
+        if !self.config.allows(raw) || namespaced(&self.config.name, raw)? != call.name {
+            return Err(ToolError::UnknownTool(call.name));
+        }
         let ms = self
             .config
             .tool_timeouts_ms
@@ -173,9 +192,10 @@ impl ToolSource for McpClient {
             .unwrap_or(&self.config.timeout_ms);
         tokio::select! {
             biased;
-            _=cancellation.cancelled()=>Err(ToolError::Cancelled(call.name)),
-            result=timeout(Duration::from_millis(*ms),self.invoke(raw,arguments))=>{
-                result.map_err(|_|ToolError::Timeout(call.name.clone()))?.map_err(|e|e.tool(&call.name))
+            _ = cancellation.cancelled() => Err(ToolError::Cancelled(call.name)),
+            result = timeout(Duration::from_millis(*ms), self.invoke(raw, arguments)) => {
+                result.map_err(|_| ToolError::Timeout(call.name.clone()))?
+                    .map_err(|e| e.tool(&call.name))
             }
         }
     }
@@ -295,12 +315,7 @@ impl Session {
                 .ok_or(Failure::Protocol)?;
             for item in result["tools"].as_array().ok_or(Failure::Protocol)? {
                 let raw = item["name"].as_str().ok_or(Failure::Protocol)?;
-                if config.deny_tools.contains(raw)
-                    || config
-                        .allow_tools
-                        .as_ref()
-                        .is_some_and(|allow| !allow.contains(raw))
-                {
+                if !config.allows(raw) {
                     continue;
                 }
                 let name = namespaced(&config.name, raw).map_err(|_| Failure::Collision)?;

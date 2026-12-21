@@ -21,7 +21,7 @@ checks require bubblewrap and [kernel support](security.md).
    through `ModelProvider`. A Python `ModelAdapter` instead supplies an async
    iterator on the host event loop. Keep its event loop alive for the run.
 3. The scheduler validates each tool name and JSON arguments against the
-   registry. Calls are serial by default. Adjacent `parallel_safe` calls may
+   current tool catalog. Calls are serial by default. Adjacent `parallel_safe` calls may
    overlap up to `max_concurrency` (default 4). Results return in request
    order. Only opt in when simultaneous calls are safe for shared resources.
 4. The first sandboxed call checks bubblewrap and namespace support.
@@ -35,6 +35,43 @@ checks require bubblewrap and [kernel support](security.md).
    Defaults allow 20 model turns and 64 tool calls. Each prompt is limited
    to 1 MiB. Prompts, accumulated answer text and retained tool results
    share a 16 MiB safety limit.
+
+## MCP tool discovery
+
+`Runtime(mcp_servers=[...])` mounts one Rust tool source per trusted
+`McpServer` alongside the sandboxed Python source. Mounts connect lazily
+on first discovery. The tools-only client requests MCP `2025-11-25` and
+accepts that revision, `2025-06-18`, `2025-03-26` and `2024-11-05`.
+It uses newline-delimited JSON-RPC over stdio or Streamable HTTP with JSON
+or SSE replies, negotiated protocol and session headers, and an optional
+GET stream for tool-list notifications. Legacy HTTP+SSE is unsupported.
+Messages and each server's combined listing are limited to 4 MiB, with
+at most 128 pages and 4096 visible tools. Use self-contained input schemas.
+The validator does not fetch external files or URLs.
+
+Before each model turn Rust merges and sorts the sources, freezes routing,
+schemas and timeouts, and charges tool definitions to the context budget.
+Retries and the entire resulting batch use this snapshot. A received
+`notifications/tools/list_changed` invalidates cached discovery for the
+next snapshot. Resuming a pending checkpoint validates it against the
+current runtime's catalog. No external server state is checkpointed.
+
+Server names must match `[A-Za-z0-9_-]{1,120}` and exclude `__`. Each
+tool becomes `mcp__<server>__<tool>`, replacing characters outside
+`[A-Za-z0-9_-]` in the tool component with underscores. Empty, control
+character and overlong names are rejected. Combined names must fit 128
+bytes. Duplicate names, including conflicts with Python tools, fail
+discovery before sending a request to the model.
+
+MCP calls run serially. `timeout_ms` applies to each call, with overrides
+by original tool name in `tool_timeouts_ms`. `discovery_timeout_ms` covers
+connection, initialization and all pages per server. Both default to 30000 ms
+and accept 1–600000 ms. Discovery errors fail the run. Successful tool
+results include MCP `content` and optional `structuredContent` and `isError`.
+Protocol, transport and server-reported call errors become `tool_error`.
+Timeouts become `tool_timeout`. Interrupted sessions reconnect at the next
+discovery. The runtime never replays a failed call. See [security](security.md#mcp-servers)
+before enabling either transport.
 
 ## Context window
 
@@ -168,7 +205,7 @@ The frozen public surface is `r_runtime.__all__`.
 | --- | --- |
 | Running | `Runtime`, `RunResult`, `RuntimeEvent` |
 | Adapters | `ModelAdapter`, `ModelRequest`, `ModelEvent` |
-| Tools | `tool`, `PythonTool`, `SandboxPolicy` |
+| Tools | `tool`, `PythonTool`, `SandboxPolicy`, `McpServer` |
 | Errors | `RRuntimeError`, `ModelError`, `SandboxError`, `ToolError`, `ToolRegistrationError` |
 
 The error classes are exported. Validation and native failures can also raise
@@ -185,3 +222,8 @@ optional root inference in `PythonTool.from_function`. Existing imports,
 constructors, explicit roots, events and exceptions remain supported.
 No version bump, deprecation or migration is required. A decorated name
 holds a `PythonTool`. Use `tool(fn)` to keep the original binding callable.
+
+Compatibility review (D2, P2.3) adds `McpServer` and optional keyword-only
+`Runtime` arguments `mcp_servers`, `allow_mcp_servers` and `deny_mcp_servers`.
+All existing imports, constructor calls, events and error categories remain
+supported. No version bump, migration or deprecation is required.

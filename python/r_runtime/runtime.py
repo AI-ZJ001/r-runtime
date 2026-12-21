@@ -11,6 +11,7 @@ from .events import RunResult, RuntimeEvent
 from .errors import SandboxError
 from ._bridge import PythonModelBridge
 from .tools import PythonTool
+from .mcp import McpServer, _mounts
 
 
 class Runtime:
@@ -20,6 +21,9 @@ class Runtime:
         self,
         *,
         tools: Iterable[PythonTool] = (),
+        mcp_servers: Iterable[McpServer] = (),
+        allow_mcp_servers: Iterable[str] | None = None,
+        deny_mcp_servers: Iterable[str] = (),
         model: str | object | None = None,
         provider: str | list[tuple[str, str]] = "deepseek",
         system_prompt: str | None = None,
@@ -113,6 +117,7 @@ class Runtime:
                 python_roots.add(str(resolved))
         package_root = str(Path(__file__).resolve().parent.parent)
         python_roots.add(package_root)
+        mounts = _mounts(mcp_servers, allow_mcp_servers, deny_mcp_servers)
         self._native = _native.NativeRuntime(
             json.dumps(config),
             json.dumps(tool_specs),
@@ -120,6 +125,7 @@ class Runtime:
             json.dumps(sorted(python_roots)),
             model_adapter,
             provider,
+            **({"mcp_servers_json": json.dumps(mounts)} if mounts else {}),
         )
 
     async def check_sandbox(self) -> None:

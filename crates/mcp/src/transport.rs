@@ -344,9 +344,13 @@ impl Drop for CancelHttp {
         if let Some((endpoint, id)) = self.0.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            handle.spawn(async move{
-                let frame=json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}});
-                let _=tokio::time::timeout(Duration::from_secs(2),endpoint.post(&frame)).await;
+            handle.spawn(async move {
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": id}
+                });
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.post(&frame)).await;
             });
         }
     }

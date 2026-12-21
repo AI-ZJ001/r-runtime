@@ -71,14 +71,6 @@ impl ToolRegistry {
             .get(name)
             .ok_or_else(|| ToolError::UnknownTool(name.to_owned()))
     }
-
-    #[cfg(test)]
-    fn validate_call(&self, call: &ToolCall) -> Result<Value, ToolError> {
-        validate_call(
-            call,
-            &validator_for(&self.get(&call.name)?.input_schema).unwrap(),
-        )
-    }
 }
 
 fn validate_call(call: &ToolCall, validator: &jsonschema::Validator) -> Result<Value, ToolError> {
@@ -227,6 +219,9 @@ impl ToolCatalog {
     }
 }
 
+pub type CallResult = (ToolCall, Result<Value, ToolError>);
+pub type TimedCallResult = (ToolCall, Result<Value, ToolError>, u64);
+
 pub struct ToolScheduler {
     sources: Vec<Arc<dyn ToolSource>>,
     permits: Arc<Semaphore>,
@@ -294,7 +289,7 @@ impl ToolScheduler {
         &self,
         calls: Vec<ToolCall>,
         cancellation: CancellationToken,
-    ) -> Result<Vec<(ToolCall, Result<Value, ToolError>)>, ToolError> {
+    ) -> Result<Vec<CallResult>, ToolError> {
         Ok(self
             .execute_batch_timed(calls, cancellation)
             .await?
@@ -308,8 +303,15 @@ impl ToolScheduler {
         &self,
         calls: Vec<ToolCall>,
         cancellation: CancellationToken,
-    ) -> Result<Vec<(ToolCall, Result<Value, ToolError>, u64)>, ToolError> {
-        let catalog = self.snapshot().await?;
+    ) -> Result<Vec<TimedCallResult>, ToolError> {
+        let catalog = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Ok(calls.into_iter().map(|call| {
+                let error = ToolError::Cancelled(call.name.clone());
+                (call, Err(error), 0)
+            }).collect()),
+            result = self.snapshot() => result?,
+        };
         self.execute_snapshot(&catalog, calls, cancellation).await
     }
 
@@ -318,7 +320,7 @@ impl ToolScheduler {
         catalog: &ToolCatalog,
         calls: Vec<ToolCall>,
         cancellation: CancellationToken,
-    ) -> Result<Vec<(ToolCall, Result<Value, ToolError>, u64)>, ToolError> {
+    ) -> Result<Vec<TimedCallResult>, ToolError> {
         let mut results = Vec::with_capacity(calls.len());
         let mut pending = JoinSet::<(usize, ToolCall, Result<Value, ToolError>, u64)>::new();
         let mut parallel_results = Vec::<(usize, ToolCall, Result<Value, ToolError>, u64)>::new();
@@ -337,7 +339,6 @@ impl ToolScheduler {
                 let result = self
                     .execute_one(entry, arguments, call.clone(), cancellation.child_token())
                     .await;
-                let (result, _) = result;
                 results.push((index, call, result, start.elapsed().as_millis() as u64));
                 continue;
             }
@@ -377,14 +378,12 @@ impl ToolScheduler {
         arguments: Value,
         call: ToolCall,
         cancellation: CancellationToken,
-    ) -> (Result<Value, ToolError>, u64) {
-        let _permit = match self.permits.acquire().await {
-            Ok(permit) => permit,
-            Err(error) => return (Err(ToolError::Join(error.to_string())), 0),
+    ) -> Result<Value, ToolError> {
+        let _permit = tokio::select! {
+            _ = cancellation.cancelled() => return Err(ToolError::Cancelled(call.name)),
+            permit = self.permits.acquire() => permit.map_err(|err| ToolError::Join(err.to_string()))?,
         };
-        let start = Instant::now();
-        let result = execute_call(entry, arguments, call, cancellation).await;
-        (result, start.elapsed().as_millis() as u64)
+        execute_call(entry, arguments, call, cancellation).await
     }
 }
 
@@ -400,8 +399,10 @@ async fn execute_call(
     tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(ToolError::Cancelled(name)),
-        result = timeout(deadline,entry.source.call(&entry.tool.original_name,call,arguments,cancellation.clone())) => {
-            result.map_err(|_|ToolError::Timeout(name))?
+        result = timeout(deadline, entry.source.call(
+            &entry.tool.original_name, call, arguments, cancellation.clone()
+        )) => {
+            result.map_err(|_| ToolError::Timeout(name))?
         }
     }
 }
@@ -534,22 +535,24 @@ mod tests {
         assert!(events[6..].iter().all(|(id, _)| id == "3" || id == "4"));
     }
 
-    #[test]
-    fn validates_tool_names_and_json_schema() {
+    #[tokio::test]
+    async fn validates_tool_names_and_json_schema() {
         let registry = ToolRegistry::new(vec![spec()]).unwrap();
+        let scheduler = ToolScheduler::new(registry, Arc::new(Recorder::default()), 1).unwrap();
+        let catalog = scheduler.snapshot().await.unwrap();
         let call = ToolCall {
             id: "call_1".into(),
             name: "read_text".into(),
             arguments: r#"{"path":"a.txt"}"#.into(),
         };
-        assert!(registry.validate_call(&call).is_ok());
+        assert!(catalog.resolve(&call).is_ok());
 
         let bad = ToolCall {
             arguments: r#"{"path":1}"#.into(),
             ..call
         };
         assert!(matches!(
-            registry.validate_call(&bad),
+            catalog.resolve(&bad),
             Err(ToolError::InvalidCall(_))
         ));
     }

@@ -260,8 +260,8 @@ impl AgentRuntime {
                 Some(snapshot) => snapshot,
                 None => tokio::select! {
                     biased;
-                    _=cancellation.cancelled()=>return Err(RuntimeError::Cancelled(Box::new(state))),
-                    result=self.scheduler.snapshot()=>result?,
+                    _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled(Box::new(state))),
+                    result = self.scheduler.snapshot() => result?,
                 },
             };
             if let Some(assistant) = pending {

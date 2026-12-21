@@ -1062,6 +1062,7 @@ dependencies = [
  "pyo3",
  "pyo3-async-runtimes",
  "r-runtime-core",
+ "r-runtime-mcp",
  "r-runtime-model",
  "r-runtime-protocol",
  "r-runtime-sandbox",

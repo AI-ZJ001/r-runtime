@@ -71,6 +71,7 @@ def handle(frame):
             "content": [{"type": "text", "text": os.getenv("LABEL", "ok")}],
             "structuredContent": {"lists": list_count},
             "isError": action == "fail",
+            "_meta": {"private": "private-canary"},
         }
     return [*notifications, {"jsonrpc": "2.0", "id": -1 if mode == "badid" else frame["id"],
                              "result": result}]
@@ -78,13 +79,26 @@ def handle(frame):
 
 def serve_http():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event
+
+    trigger = Event()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
-            self.send_error(405)
+            if self.path != "/events":
+                self.send_error(405)
+                return
+            assert self.headers["Mcp-Session-Id"] == "fixture"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if trigger.wait(5):
+                self.wfile.write(f"data: {json.dumps(notification)}\n\n".encode())
+                self.wfile.flush()
+                time.sleep(10)
 
         def do_POST(self):
             frame = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -93,7 +107,14 @@ def serve_http():
             if not init:
                 assert self.headers["Mcp-Session-Id"] == "fixture"
                 assert self.headers["MCP-Protocol-Version"] == "2025-06-18"
-            frames = handle(frame)
+            if frame["method"] == "notifications/cancelled":
+                print("cancelled", frame["params"]["requestId"], flush=True)
+                frames = []
+            else:
+                frames = handle(frame)
+                if self.path == "/events" and len(frames) == 2:
+                    frames = frames[1:]
+                    trigger.set()
             self.send_response(200 if frames else 202)
             if init:
                 self.send_header("Mcp-Session-Id", "fixture")
