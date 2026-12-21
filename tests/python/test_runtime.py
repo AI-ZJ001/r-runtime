@@ -19,6 +19,22 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "max_context_tokens"):
                 r_runtime.Runtime(model=object(), max_context_tokens=0)
 
+    def test_retry_config_validation_and_forwarding(self):
+        with patch.object(r_runtime, "_native", create=True) as native:
+            for retries, backoff in ((0, 0), (10, 60_000)):
+                r_runtime.Runtime(model=object(), max_model_retries=retries, retry_backoff_ms=backoff)
+                config = json.loads(native.NativeRuntime.call_args.args[0])
+                self.assertEqual(config["max_model_retries"], retries)
+                self.assertEqual(config["retry_backoff_ms"], backoff)
+            for retries, backoff, message in (
+                (-1, 100, "max_model_retries"),
+                (11, 100, "max_model_retries"),
+                (2, -1, "retry_backoff_ms"),
+                (2, 60_001, "retry_backoff_ms"),
+            ):
+                with self.assertRaisesRegex(ValueError, message):
+                    r_runtime.Runtime(model=object(), max_model_retries=retries, retry_backoff_ms=backoff)
+
     def test_optional_system_prompt_reaches_native_config(self):
         with patch.object(r_runtime, "_native", create=True) as native:
             r_runtime.Runtime(model=object())

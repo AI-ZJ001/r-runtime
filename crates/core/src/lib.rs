@@ -10,6 +10,7 @@ use r_runtime_protocol::{RunResult, RuntimeConfig, RuntimeEvent};
 use r_runtime_tools::{ToolError, ToolExecutor, ToolScheduler};
 use thiserror::Error;
 use tokio::sync::mpsc;
+use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
@@ -122,13 +123,15 @@ impl<E: ToolExecutor> AgentRuntime<E> {
             }
             emit(&events, RuntimeEvent::ModelStarted { turn }).await?;
             let turn_started = Instant::now();
-            let model_span = tracing::info_span!("model_turn", turn);
             trim_history(&mut request.messages, budget);
             let model_result = tokio::select! {
                 _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
-                result = async {
-                    self.start_turn(&mut request).instrument(model_span).await
-                } => result,
+                result = self.start_model_turn(
+                    &mut request,
+                    turn,
+                    &events,
+                    cancellation.clone(),
+                ) => result,
             };
             let mut stream = model_result?;
 
@@ -233,6 +236,13 @@ impl<E: ToolExecutor> AgentRuntime<E> {
                     Ok(value) => {
                         serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned())
                     }
+                    Err(ToolError::Timeout(name)) => serde_json::json!({
+                        "error": {
+                            "type": "tool_timeout",
+                            "message": format!("tool timed out: {}", name),
+                        }
+                    })
+                    .to_string(),
                     Err(error) => serde_json::json!({
                         "error": {
                             "type": "tool_error",
@@ -263,6 +273,47 @@ impl<E: ToolExecutor> AgentRuntime<E> {
             }
         }
         Err(RuntimeError::TurnLimit(self.config.max_turns))
+    }
+
+    async fn start_model_turn(
+        &self,
+        request: &mut ModelRequest,
+        turn: u32,
+        events: &mpsc::Sender<RuntimeEvent>,
+        cancellation: CancellationToken,
+    ) -> Result<ModelStream, RuntimeError> {
+        let max_attempts = self.config.max_model_retries.saturating_add(1).max(1);
+        for attempt in 1..=max_attempts {
+            let model_span = tracing::info_span!("model_call", turn, attempt);
+            let result = self.start_turn(request).instrument(model_span).await;
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(error) if error.is_retryable() && attempt < max_attempts => {
+                    emit(
+                        events,
+                        RuntimeEvent::ModelRetrying {
+                            turn,
+                            attempt,
+                            max_attempts,
+                            reason: error.retry_reason(),
+                        },
+                    )
+                    .await?;
+                    let backoff = self
+                        .config
+                        .retry_backoff_ms
+                        .saturating_mul(1_u64 << attempt.saturating_sub(1).min(10));
+                    tokio::select! {
+                        _ = cancellation.cancelled() => {
+                            return Err(RuntimeError::Cancelled);
+                        }
+                        _ = sleep(Duration::from_millis(backoff)) => {}
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        unreachable!("max_model_retries always permits at least one model attempt")
     }
 
     async fn start_turn(&self, request: &mut ModelRequest) -> Result<ModelStream, ModelError> {
@@ -391,7 +442,7 @@ mod tests {
         }
     }
 
-    fn scheduler() -> ToolScheduler<TestExecutor> {
+    fn scheduler_with(timeout_ms: u64) -> ToolScheduler<TestExecutor> {
         let registry = ToolRegistry::new(vec![PythonToolSpec {
             name: "read_text".into(),
             import_path: "fixture.tools:read_text".into(),
@@ -403,11 +454,18 @@ mod tests {
                 "required": ["path"],
                 "additionalProperties": false
             }),
-            sandbox: SandboxPolicy::default(),
+            sandbox: SandboxPolicy {
+                timeout_ms,
+                ..SandboxPolicy::default()
+            },
             parallel_safe: false,
         }])
         .unwrap();
         ToolScheduler::new(registry, Arc::new(TestExecutor), 2).unwrap()
+    }
+
+    fn scheduler() -> ToolScheduler<TestExecutor> {
+        scheduler_with(SandboxPolicy::default().timeout_ms)
     }
 
     fn completed() -> ModelEvent {
@@ -542,7 +600,7 @@ mod tests {
                 vec![Ok(ModelEvent::TextDelta("partial".into())), context],
                 1,
             ),
-            (vec![Err(ModelError::Transport("offline".into()))], 1),
+            (vec![Err(ModelError::Transport("offline".into()))], 3),
         ] {
             let provider = Arc::new(MockModelProvider::with_results(events));
             let runtime =
@@ -554,6 +612,137 @@ mod tests {
             assert!(matches!(result, Err(RuntimeError::Model(_))));
             assert_eq!(provider.requests().len(), attempts);
         }
+    }
+
+    #[tokio::test]
+    async fn retryable_model_error_retries_then_succeeds() {
+        let config = RuntimeConfig {
+            retry_backoff_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let (result, requests, events) = run_queue(
+            config,
+            [
+                Err(ModelError::Http {
+                    status: 429,
+                    message: "rate limited".into(),
+                }),
+                Ok(vec![ModelEvent::TextDelta("recovered".into()), completed()]),
+            ],
+        )
+        .await;
+        assert_eq!(result.text, "recovered");
+        assert_eq!(requests.len(), 2);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::ModelRetrying {
+                turn: 1,
+                attempt: 1,
+                max_attempts: 3,
+                reason,
+            } if reason == "HTTP 429"
+        )));
+    }
+
+    #[tokio::test]
+    async fn non_retryable_model_error_fails_without_retrying() {
+        let provider = Arc::new(QueueProvider {
+            turns: Mutex::new(VecDeque::from([Err(ModelError::Http {
+                status: 401,
+                message: "unauthorized".into(),
+            })])),
+            requests: Mutex::default(),
+        });
+        let runtime = AgentRuntime::new(provider.clone(), scheduler(), RuntimeConfig::default());
+        let (sender, mut receiver) = mpsc::channel(64);
+        let result = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await;
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Model(ModelError::Http { status: 401, .. }))
+        ));
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, RuntimeEvent::ModelRetrying { .. })));
+    }
+
+    #[tokio::test]
+    async fn model_retries_stop_at_max_model_retries() {
+        let config = RuntimeConfig {
+            max_model_retries: 1,
+            retry_backoff_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let provider = Arc::new(QueueProvider {
+            turns: Mutex::new(VecDeque::from([
+                Err(ModelError::Http {
+                    status: 500,
+                    message: "server error".into(),
+                }),
+                Err(ModelError::Http {
+                    status: 503,
+                    message: "unavailable".into(),
+                }),
+            ])),
+            requests: Mutex::default(),
+        });
+        let runtime = AgentRuntime::new(provider.clone(), scheduler(), config);
+        let (sender, mut receiver) = mpsc::channel(64);
+        let result = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await;
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Model(ModelError::Http { status: 503, .. }))
+        ));
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        let retries = events
+            .iter()
+            .filter(|event| matches!(event, RuntimeEvent::ModelRetrying { .. }))
+            .count();
+        assert_eq!(retries, 1);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::ModelRetrying {
+                attempt: 1,
+                max_attempts: 2,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn tool_timeout_is_reported_to_model_and_run_continues() {
+        let provider = Arc::new(QueueProvider {
+            turns: Mutex::new(VecDeque::from([
+                Ok(tool_turn(&["slow"])),
+                Ok(vec![ModelEvent::TextDelta("recovered".into()), completed()]),
+            ])),
+            requests: Mutex::default(),
+        });
+        let runtime =
+            AgentRuntime::new(provider.clone(), scheduler_with(5), RuntimeConfig::default());
+        let (sender, mut receiver) = mpsc::channel(64);
+        let result = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await
+            .unwrap();
+        assert_eq!(result.text, "recovered");
+        assert_eq!(result.tool_calls, 1);
+        let requests = std::mem::take(&mut *provider.requests.lock().unwrap());
+        assert_eq!(requests.len(), 2);
+        let tool_message = requests[1].messages.last().unwrap();
+        assert_eq!(tool_message.tool_call_id.as_deref(), Some("slow"));
+        let content: Value = serde_json::from_str(tool_message.content.as_deref().unwrap()).unwrap();
+        assert_eq!(content["error"]["type"], "tool_timeout");
+        let events: Vec<RuntimeEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, RuntimeEvent::ToolFinished { .. })));
     }
 
     #[tokio::test]

@@ -103,6 +103,12 @@ pub enum RuntimeEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         usage: Option<ModelTokenUsage>,
     },
+    ModelRetrying {
+        turn: u32,
+        attempt: u32,
+        max_attempts: u32,
+        reason: String,
+    },
     TextDelta {
         text: String,
     },
@@ -145,6 +151,10 @@ pub struct RuntimeConfig {
     /// Approximate input budget for the sliding conversation window.
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
+    #[serde(default = "default_max_model_retries")]
+    pub max_model_retries: u32,
+    #[serde(default = "default_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
     #[serde(default = "default_model")]
     pub model: String,
     #[serde(default = "default_max_turns")]
@@ -164,6 +174,8 @@ impl Default for RuntimeConfig {
         Self {
             system_prompt: None,
             max_context_tokens: default_max_context_tokens(),
+            max_model_retries: default_max_model_retries(),
+            retry_backoff_ms: default_retry_backoff_ms(),
             model: default_model(),
             max_turns: default_max_turns(),
             max_tool_calls: default_max_tool_calls(),
@@ -180,6 +192,14 @@ fn default_model() -> String {
 
 fn default_max_context_tokens() -> usize {
     32_768
+}
+
+fn default_max_model_retries() -> u32 {
+    2
+}
+
+fn default_retry_backoff_ms() -> u64 {
+    100
 }
 
 fn default_max_turns() -> u32 {

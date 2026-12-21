@@ -146,6 +146,12 @@ fn validate_config(config: &RuntimeConfig) -> Result<(), String> {
     if config.max_context_tokens == 0 {
         return Err("max_context_tokens must be greater than zero".into());
     }
+    if config.max_model_retries > 10 {
+        return Err("max_model_retries must be between 0 and 10".into());
+    }
+    if config.retry_backoff_ms > 60_000 {
+        return Err("retry_backoff_ms must be between 0 and 60000".into());
+    }
     if config.max_tokens == Some(0) {
         return Err("max_tokens must be greater than zero".into());
     }

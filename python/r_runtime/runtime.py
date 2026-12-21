@@ -23,6 +23,8 @@ class Runtime:
         provider: str = "deepseek",
         system_prompt: str | None = None,
         max_context_tokens: int = 32_768,
+        max_model_retries: int = 2,
+        retry_backoff_ms: int = 100,
         max_turns: int = 20,
         max_tool_calls: int = 64,
         max_concurrency: int = 4,
@@ -41,6 +43,10 @@ class Runtime:
             raise builtins.RuntimeError(f"{key} must be set before creating Runtime")
         if max_context_tokens <= 0:
             raise ValueError("max_context_tokens must be greater than zero")
+        if not 0 <= max_model_retries <= 10:
+            raise ValueError("max_model_retries must be between 0 and 10")
+        if not 0 <= retry_backoff_ms <= 60_000:
+            raise ValueError("retry_backoff_ms must be between 0 and 60000")
         if not 1 <= max_turns <= 1000:
             raise ValueError("max_turns must be between 1 and 1000")
         if not 1 <= max_tool_calls <= 10_000:
@@ -51,6 +57,8 @@ class Runtime:
         config = {
             "system_prompt": system_prompt,
             "max_context_tokens": max_context_tokens,
+            "max_model_retries": max_model_retries,
+            "retry_backoff_ms": retry_backoff_ms,
             "model": (model if isinstance(model, str) else None)
             or os.environ.get("DEEPSEEK_MODEL", "deepseek-flash"),
             "max_turns": max_turns,

@@ -33,6 +33,25 @@ pub enum ModelError {
 }
 
 impl ModelError {
+    /// Network failures and transient provider responses can be retried safely
+    /// before any streamed output is delivered.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Transport(_) => true,
+            Self::Http { status, .. } => matches!(status, 408 | 425 | 429 | 500..=599),
+            Self::Configuration(_) | Self::Protocol(_) => false,
+        }
+    }
+
+    pub fn retry_reason(&self) -> String {
+        match self {
+            Self::Transport(_) => "transport failure".to_owned(),
+            Self::Http { status, .. } => format!("HTTP {status}"),
+            Self::Configuration(_) => "configuration error".to_owned(),
+            Self::Protocol(_) => "protocol error".to_owned(),
+        }
+    }
+
     pub fn is_context_limit(&self) -> bool {
         match self {
             Self::Http {

@@ -78,6 +78,20 @@ subscriber in place. Text, prompts, tool arguments and results are not span
 fields. Event timings and token usage are available whether tracing is enabled
 or not.
 
+## Model retry policy
+
+Transient model transport failures and HTTP 408, 425, 429, and 5xx responses
+retry before streamed output begins. Configure the number of retries after the
+initial attempt with Runtime(max_model_retries=2) and the initial delay with
+Runtime(retry_backoff_ms=100). Delays grow exponentially and are cancellable.
+Authentication, configuration, protocol, and context-window errors fail fast.
+Failures after visible stream output are not replayed, which prevents duplicate
+text. Each retry emits model_retrying with its turn, attempt, maximum attempts,
+and a redacted reason.
+
+Tool timeouts are never retried automatically. They are returned to the model
+as a tool_timeout error result so it can adjust or choose another tool.
+
 ## Public Python API
 
 The frozen type set is `r_runtime.__all__`.
