@@ -72,8 +72,34 @@ print(result.text)
 from pathlib import Path
 
 def read_text(path: str) -> str:
+    """Read a UTF-8 text file from the workspace."""
     return Path(path).read_text(encoding="utf-8")
 ```
+
+The explicit constructor above gives you full control over the schema. For
+the same registration with less boilerplate, put `app/tools` on the host's
+Python import path and use this in place of the `PythonTool(...)` definition.
+Only import trusted modules this way. Importing the function and resolving
+its annotations run on the host, outside the worker sandbox.
+
+```python
+from my_tools import read_text
+
+tool = PythonTool.from_function(
+    read_text,
+    import_roots=(str(tool_source),),
+    sandbox=SandboxPolicy(read_roots=(str(workspace),)),
+    parallel_safe=True,
+)
+runtime = Runtime(tools=[tool])
+```
+
+The helper uses the first docstring line as the description and skips
+parameter descriptions. Annotate keyword-callable parameters with `str`,
+`int`, `float`, `bool`, `list[T]` or `dict[str, T]`. Defaults make keys
+optional. `Optional[T]` and `T | None` also allow JSON `null` and make a key
+optional in the schema. Give such parameters a Python default (for example,
+`limit: int | None = None`) so the function can be called when a key is omitted.
 
 The worker's current directory is the first writable root, or the first read-only root when no writable root is configured. In the example that is the `workspace` directory, so `path="report.txt"` resolves inside that root.
 

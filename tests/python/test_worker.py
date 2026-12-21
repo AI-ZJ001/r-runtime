@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import subprocess
@@ -5,6 +6,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from r_runtime import PythonTool
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2] / "python"
@@ -108,6 +111,32 @@ class WorkerProcessTests(unittest.TestCase):
         response = json.loads(proc.stdout)
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"], "tool result exceeds 4 MiB")
+
+    def test_nullable_without_default_surfaces_tool_error_when_omitted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "nullable_tool.py"
+            source.write_text(
+                "def lookup(name: str, limit: int | None) -> str:\n"
+                "    return f'{name}:{limit}'\n",
+                encoding="utf-8",
+            )
+            spec = importlib.util.spec_from_file_location("nullable_tool", source)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            tool = PythonTool.from_function(module.lookup, import_roots=(str(root),))
+            self.assertNotIn("limit", tool.input_schema["required"])
+            omitted = self.call_worker(
+                worker_request(tool.import_path, {"name": "Ada"}), root
+            )
+            provided = self.call_worker(
+                worker_request(tool.import_path, {"name": "Ada", "limit": 2}), root
+            )
+        self.assertEqual(omitted.returncode, 0)
+        response = json.loads(omitted.stdout)
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"], "tool raised TypeError")
+        self.assertEqual(json.loads(provided.stdout)["value"], "Ada:2")
 
     def test_rejects_invalid_resource_limits(self):
         request = worker_request("tool_module:greet", {}, open_file_limit=1)
