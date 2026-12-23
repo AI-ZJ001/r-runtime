@@ -6,11 +6,14 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 
-def _strings(values: Iterable[str], label: str) -> tuple[str, ...]:
+def _strings(values: Iterable[str], label: str, *, allow_empty: bool = False) -> tuple[str, ...]:
     if isinstance(values, (str, bytes)):
         raise ValueError(f"{label} must be a collection of strings")
     items = tuple(values)
-    if any(not isinstance(item, str) or "\0" in item for item in items):
+    if any(
+        not isinstance(item, str) or "\0" in item or (not allow_empty and not item.strip())
+        for item in items
+    ):
         raise ValueError(f"invalid {label}")
     return items
 
@@ -19,9 +22,11 @@ def _strings(values: Iterable[str], label: str) -> tuple[str, ...]:
 class McpServer:
     """Mount a trusted, unsandboxed stdio command or Streamable HTTP endpoint.
 
-    Filters and timeout overrides use the original names returned by tools/list.
-    Deny takes precedence. Only explicitly supplied environment variables and a
-    minimal PATH are passed to a local server.
+    Filters and timeout overrides use nonblank, NUL-free names from tools/list.
+    Deny takes precedence. ``parallel_safe_tools`` names original tools that the
+    scheduler may overlap with adjacent parallel-safe calls; it is empty by
+    default. Only explicitly supplied environment variables and a minimal PATH
+    are passed to a local server.
     """
 
     name: str
@@ -31,6 +36,7 @@ class McpServer:
     url: str | None = field(default=None, repr=False)
     allow_tools: tuple[str, ...] | None = None
     deny_tools: tuple[str, ...] = ()
+    parallel_safe_tools: tuple[str, ...] = ()
     timeout_ms: int = 30_000
     tool_timeouts_ms: Mapping[str, int] = field(default_factory=dict)
     discovery_timeout_ms: int = 30_000
@@ -58,10 +64,10 @@ class McpServer:
             if (not isinstance(key, str) or not key or "=" in key or "\0" in key
                     or not isinstance(value, str) or "\0" in value):
                 raise ValueError("invalid MCP env")
-        for attr in ("args", "allow_tools", "deny_tools"):
+        for attr in ("args", "allow_tools", "deny_tools", "parallel_safe_tools"):
             items = getattr(self, attr)
             if items is not None:
-                object.__setattr__(self, attr, _strings(items, attr))
+                object.__setattr__(self, attr, _strings(items, attr, allow_empty=attr == "args"))
         _strings(self.tool_timeouts_ms, "tool_timeouts_ms")
         for ms in (self.timeout_ms, self.discovery_timeout_ms, *self.tool_timeouts_ms.values()):
             if type(ms) is not int or not 1 <= ms <= 600_000:
@@ -72,6 +78,7 @@ class McpServer:
             "name": self.name, "command": self.command, "url": self.url,
             "args": self.args, "env": dict(self.env or {}),
             "allow_tools": self.allow_tools, "deny_tools": self.deny_tools,
+            "parallel_safe_tools": self.parallel_safe_tools,
             "timeout_ms": self.timeout_ms, "tool_timeouts_ms": dict(self.tool_timeouts_ms),
             "discovery_timeout_ms": self.discovery_timeout_ms,
         }

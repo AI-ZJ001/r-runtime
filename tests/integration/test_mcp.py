@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from r_runtime import McpServer, ModelEvent, PythonTool, Runtime
+from r_runtime import McpServer, ModelEvent, PythonTool, Runtime, ToolError
 
 FIXTURE = Path(__file__).resolve().parents[2] / "crates/mcp/tests/fixture.py"
 ECHO = "mcp__local__echo_it"
@@ -120,8 +120,9 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         model = LocalModel()
         conflict = PythonTool(name=ECHO, import_path="example:run", description="conflict",
                               import_roots=(str(FIXTURE.parent),), input_schema={"type": "object"})
-        with self.assertRaisesRegex(RuntimeError, "duplicate tool name"):
+        with self.assertRaisesRegex(ToolError, "duplicate tool name") as caught:
             await Runtime(model=model, tools=[conflict], mcp_servers=[server()]).run("test")
+        self.assertEqual(caught.exception.code, "tool_error")
         self.assertEqual(model.catalogs, [])
 
     async def test_http_push_refreshes_next_catalog(self):
@@ -254,3 +255,30 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             async with asyncio.timeout(5):
                 await runtime.run("test")
         self.assertEqual(model.catalogs, [])
+
+    async def test_aclose_and_context_manager_reap_stdio_and_close_http(self):
+        model = LocalModel((ECHO, "pid"))
+        async with Runtime(model=model, mcp_servers=[server()]) as runtime:
+            result = await runtime.run("test")
+            pid = json.loads(result.text)[0]["content"][0]["text"]
+            process = Path("/proc", pid)
+            self.assertTrue(process.exists())
+        self.assertFalse(process.exists(), f"MCP stdio child PID {pid} was not reaped on aclose")
+        await runtime.aclose()
+
+        peer = await asyncio.create_subprocess_exec(
+            sys.executable, str(FIXTURE), "http", stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            async with asyncio.timeout(8):
+                url = (await peer.stdout.readline()).decode().strip().removesuffix("/mcp")
+                async with Runtime(
+                    model=LocalModel((ECHO, "ok")),
+                    mcp_servers=[McpServer("local", url=url + "/events", timeout_ms=300)],
+                ) as http_runtime:
+                    result = await http_runtime.run("test")
+                    self.assertEqual(json.loads(result.text)[0]["content"][0]["text"], "ok")
+                await http_runtime.aclose()
+        finally:
+            peer.kill()
+            await peer.wait()

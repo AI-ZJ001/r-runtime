@@ -19,10 +19,23 @@ use uuid::Uuid;
 mod builtin;
 pub use builtin::BuiltinSource;
 
+pub mod platform;
+pub mod seatbelt;
+pub mod windows;
+
+pub use platform::{PlatformSupport, SandboxBackend, current_backend, platform_status};
+
 const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_BOUND_ROOTS: usize = 128;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuiltinSearchMode {
+    #[default]
+    Host,
+    Sandbox,
+}
 
 #[derive(Clone, Debug)]
 pub struct SandboxConfig {
@@ -30,6 +43,7 @@ pub struct SandboxConfig {
     pub python_roots: Vec<PathBuf>,
     pub bwrap: Option<PathBuf>,
     pub worker_module: String,
+    pub builtin_search_mode: BuiltinSearchMode,
     pub warm_pool_size: usize,
     pub warm_pool_idle_ms: u64,
     pub cgroup_v2: bool,
@@ -42,6 +56,7 @@ impl SandboxConfig {
             python_roots,
             bwrap: None,
             worker_module: "r_runtime._worker".to_owned(),
+            builtin_search_mode: BuiltinSearchMode::Host,
             warm_pool_size: 0,
             warm_pool_idle_ms: 30_000,
             cgroup_v2: false,
@@ -67,6 +82,8 @@ pub enum SandboxError {
     SandboxUnavailable,
     #[error("sandbox policy is invalid: {0}")]
     InvalidPolicy(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
     #[error("required seccomp filter could not be created")]
     SeccompUnavailable,
     #[error("sandbox worker output exceeded its limit")]
@@ -166,6 +183,20 @@ impl SandboxedPythonExecutor {
         #[cfg(not(target_os = "linux"))]
         {
             Err(SandboxError::UnsupportedPlatform)
+        }
+    }
+
+    /// Kill and reap any idle prewarmed sandbox workers. Idempotent.
+    pub async fn close(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let drained: Vec<PreparedSandbox> = {
+                let mut pool = self.pool.lock().await;
+                pool.drain().flat_map(|(_, list)| list).collect()
+            };
+            for mut prepared in drained {
+                prepared.kill_and_wait().await;
+            }
         }
     }
 
@@ -465,8 +496,9 @@ impl SandboxedPythonExecutor {
         let stderr = child.stderr.take();
         let mut output_limit = policy.output_limit_bytes.min(MAX_RESULT_BYTES);
         if let Worker::Builtin(name) = worker
-            && name == "read_file"
+            && matches!(name.as_str(), "read_file" | "grep" | "glob")
         {
+            // Allow the read header or search result envelope outside the payload budget.
             output_limit = output_limit.saturating_add(64);
         }
         Ok(PreparedSandbox {
@@ -644,27 +676,47 @@ struct PreparedSandbox {
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for PreparedSandbox {
-    fn drop(&mut self) {
-        if self.armed {
-            if let Some(pidfd) = &self.pidfd {
-                use std::os::fd::AsRawFd;
-                unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        pidfd.as_raw_fd(),
-                        libc::SIGKILL,
-                        0usize,
-                        0usize,
-                    );
-                }
-            } else if let Some(pid) = self.child.id() {
-                unsafe {
-                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-                }
+impl PreparedSandbox {
+    fn kill_now(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(pidfd) = &self.pidfd {
+            use std::os::fd::AsRawFd;
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    libc::SIGKILL,
+                    0usize,
+                    0usize,
+                );
+            }
+        } else if let Some(pid) = self.child.id() {
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
             }
         }
-        if let Some(dir) = &self.cgroup_dir {
+        self.armed = false;
+    }
+
+    pub(crate) async fn kill_and_wait(&mut self) {
+        self.stdin.take();
+        self.stdout.take();
+        self.stderr.take();
+        self.kill_now();
+        let _ = self.child.wait().await;
+        if let Some(dir) = self.cgroup_dir.take() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PreparedSandbox {
+    fn drop(&mut self) {
+        self.kill_now();
+        if let Some(dir) = self.cgroup_dir.take() {
             let _ = std::fs::remove_dir(dir);
         }
     }
@@ -848,7 +900,7 @@ fn resolve_mounts(
         .any(|write| read_roots.iter().any(|read| read.path == write.path))
     {
         return Err(SandboxError::InvalidPolicy(
-            "a filesystem root cannot be both read-only and writable".into(),
+            SandboxPolicy::ROOT_CONFLICT_ERROR.into(),
         ));
     }
     let mut mount_map = std::collections::BTreeMap::<PathBuf, (CanonicalRoot, bool)>::new();
@@ -1880,5 +1932,42 @@ def connect(port):
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn executor_close_drains_and_reaps_warm_pool_workers_idempotently() {
+        let mut config = python_config().unwrap();
+        config.warm_pool_size = 2;
+        let executor = SandboxedPythonExecutor::new(config).unwrap();
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("runtime_fixture.py"),
+            "def read_text(path):\n    return path\n",
+        )
+        .unwrap();
+        let tool = spec(package.path(), package.path());
+        let result = executor
+            .execute(tool, call(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result, "file");
+        let pids: Vec<u32> = {
+            let pool = executor.pool.lock().await;
+            pool.values()
+                .flatten()
+                .filter_map(|prepared| prepared.child.id())
+                .collect()
+        };
+        assert_eq!(pids.len(), 2);
+        executor.close().await;
+        assert!(executor.pool.lock().await.is_empty());
+        for pid in pids {
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "warm pool worker PID {pid} was not reaped"
+            );
+        }
+        // Calling close() again is a safe no-op.
+        executor.close().await;
     }
 }

@@ -122,6 +122,8 @@ class LocalModel:
         if request.messages[-1]["role"] == "user":
             name = request.tools[0]["name"]
             args = {"command": "touch " + shlex.quote(sys.argv[1] + "/executed")} if name == "bash" else {}
+            if name in ("grep", "glob"):
+                args = {"pattern": "RuntimeError" if name == "grep" else "*.py"}
             yield ModelEvent.tool_call("call", name, json.dumps(args))
         else:
             yield ModelEvent.text_delta(request.messages[-1]["content"])
@@ -133,8 +135,16 @@ async def main():
         name="test_tool", description="Test", import_path="sample:run",
         import_roots=(root,), input_schema={"type": "object"},
     )
+    searches = [
+        dict(model=LocalModel(), builtin_tools=(name,), builtin_sandbox=SandboxPolicy(read_roots=(root,)))
+        for name in ("grep", "glob")
+    ]
+    for options, key in zip(searches, ("matches", "paths")):
+        result = await Runtime(**options).run("test")
+        assert json.loads(result.text)[key], result.text
     for runtime in (
         Runtime(model=LocalModel(), tools=[tool]),
+        *(Runtime(**options, builtin_search_mode="sandbox") for options in searches),
         Runtime(model=LocalModel(), builtin_tools=("bash",),
                 builtin_sandbox=SandboxPolicy(write_roots=(root,))),
     ):

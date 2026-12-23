@@ -290,3 +290,98 @@ async fn crash_timeout_cancel_then_reconnect() {
     client.list().await.unwrap();
     call(&client, "ok", CancellationToken::new()).await.unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_calls_are_multiplexed_and_respect_parallel_flags() {
+    let script = r#"
+import json, sys, time
+pending = []
+for line in sys.stdin:
+    frame = json.loads(line)
+    method = frame.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"p","version":"1"}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"result":{"tools":[{"name":"a","description":"a","inputSchema":{"type":"object"}},{"name":"b","description":"b","inputSchema":{"type":"object"}}]}}), flush=True)
+    elif method == "tools/call":
+        pending.append(frame)
+        if len(pending) == 2:
+            time.sleep(0.05)
+            for item in reversed(pending):
+                text = item["params"]["arguments"].get("action", "")
+                print(json.dumps({"jsonrpc":"2.0","id":item["id"],"result":{"content":[{"type":"text","text":text}]}}), flush=True)
+            pending = []
+"#;
+    let config = json!({
+        "name": "test", "command": "python3", "args": ["-c", script],
+        "timeout_ms": 2000, "discovery_timeout_ms": 2000,
+        "parallel_safe_tools": ["a"]
+    });
+    let client =
+        std::sync::Arc::new(McpClient::new(serde_json::from_value(config).unwrap()).unwrap());
+    let tools = client.list().await.unwrap();
+    let flags: Vec<_> = tools
+        .iter()
+        .map(|tool| (tool.original_name.as_str(), tool.parallel_safe))
+        .collect();
+    assert_eq!(flags, [("a", true), ("b", false)]);
+
+    async fn invoke(
+        client: std::sync::Arc<McpClient>,
+        name: &'static str,
+        action: &'static str,
+    ) -> Result<Value, ToolError> {
+        let args = json!({"action": action});
+        client
+            .call(
+                name,
+                ToolCall {
+                    id: action.into(),
+                    name: format!("mcp__test__{name}"),
+                    arguments: args.to_string(),
+                },
+                args,
+                CancellationToken::new(),
+            )
+            .await
+    }
+    let (first, second) = tokio::join!(
+        invoke(client.clone(), "a", "first"),
+        invoke(client.clone(), "b", "second")
+    );
+    assert_eq!(first.unwrap()["content"][0]["text"], "first");
+    assert_eq!(second.unwrap()["content"][0]["text"], "second");
+}
+
+#[tokio::test]
+async fn close_reaps_stdio_child_and_closes_http_session_idempotently() {
+    let stdio = client("stdio", 2000);
+    stdio.list().await.unwrap();
+    let result = call(&stdio, "pid", CancellationToken::new()).await.unwrap();
+    let pid = result["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+    stdio.close().await;
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "MCP stdio child PID {pid} was not reaped by close()"
+    );
+    stdio.close().await;
+
+    let mut server = Command::new("python3")
+        .args([FIXTURE, "http"])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut url)
+        .await
+        .unwrap();
+    let events_url = url.trim().trim_end_matches("/mcp").to_owned() + "/events";
+    let http = client(&events_url, 2000);
+    http.list().await.unwrap();
+    http.close().await;
+    http.close().await;
+    server.kill().await.unwrap();
+}

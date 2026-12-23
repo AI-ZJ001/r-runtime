@@ -1,6 +1,8 @@
 //! Standalone Linux executable, started only inside bubblewrap.
+#[path = "../search/src/worker_setup.rs"]
+mod worker_setup;
+
 use std::{
-    env,
     ffi::{c_char, CString},
     fs::{self, File, OpenOptions, Permissions},
     io::{self, BufRead, BufReader, Read, Write},
@@ -20,7 +22,6 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn setrlimit64(resource: i32, limits: *const u64) -> i32;
     fn renameat(
         olddirfd: i32,
         oldpath: *const c_char,
@@ -106,14 +107,53 @@ fn c_name(name: &std::ffi::OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
 }
 
-// Replace the target atomically so a failed write never truncates existing content.
-fn write_atomic(
+struct Staged {
+    dir: File,
+    temp_name: String,
+    target: CString,
+}
+
+impl Staged {
+    // Commit the staged replacement with a single atomic rename.
+    fn commit(mut self) -> io::Result<()> {
+        let old = c_name(std::ffi::OsStr::new(&self.temp_name))?;
+        if unsafe {
+            renameat(
+                self.dir.as_raw_fd(),
+                old.as_ptr(),
+                self.dir.as_raw_fd(),
+                self.target.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        self.temp_name.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if self.temp_name.is_empty() {
+            return;
+        }
+        if let Ok(raw) = CString::new(self.temp_name.as_str()) {
+            unsafe {
+                unlinkat(self.dir.as_raw_fd(), raw.as_ptr(), AT_FDCWD_NO_FLAGS);
+            }
+        }
+    }
+}
+
+// Write a temporary sibling first. Nothing at the target changes until commit.
+fn stage_atomic(
     path: &Path,
     content: &[u8],
     nofollow: i32,
     create_parents: bool,
-) -> io::Result<()> {
-    use std::io::{Error, ErrorKind};
+) -> io::Result<Staged> {
+    use std::io::{ErrorKind, Error};
 
     let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
     let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
@@ -152,28 +192,27 @@ fn write_atomic(
         }
         created.ok_or(ErrorKind::AlreadyExists)?
     };
-    let cleanup = |name: &str| unsafe {
-        if let Ok(raw) = CString::new(name) {
-            unlinkat(dir.as_raw_fd(), raw.as_ptr(), AT_FDCWD_NO_FLAGS);
-        }
+    let staged = Staged {
+        dir,
+        temp_name,
+        target: c_name(name)?,
     };
-    let result = (|| -> io::Result<()> {
-        file.write_all(content)?;
-        if let Some(mode) = mode {
-            file.set_permissions(Permissions::from_mode(mode))?;
-        }
-        file.flush()?;
-        let old = CString::new(temp_name.as_str())?;
-        let new = c_name(name)?;
-        if unsafe { renameat(dir.as_raw_fd(), old.as_ptr(), dir.as_raw_fd(), new.as_ptr()) } != 0 {
-            return Err(Error::last_os_error());
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        cleanup(&temp_name);
+    file.write_all(content)?;
+    if let Some(mode) = mode {
+        file.set_permissions(Permissions::from_mode(mode))?;
     }
-    result
+    file.flush()?;
+    Ok(staged)
+}
+
+// Replace the target atomically so a failed write never truncates existing content.
+fn write_atomic(
+    path: &Path,
+    content: &[u8],
+    nofollow: i32,
+    create_parents: bool,
+) -> io::Result<()> {
+    stage_atomic(path, content, nofollow, create_parents)?.commit()
 }
 
 fn read_file(
@@ -385,6 +424,10 @@ fn apply_patch(data: &[u8], nofollow: i32) -> io::Result<()> {
         Edit { path: String, content: Vec<u8> },
         Delete { path: String },
     }
+    enum Commit {
+        Replace(Staged),
+        Delete { dir: File, name: CString },
+    }
     let mut planned = Vec::with_capacity(operations.len());
     for operation in operations {
         match operation {
@@ -443,21 +486,44 @@ fn apply_patch(data: &[u8], nofollow: i32) -> io::Result<()> {
             }
         }
     }
+    // Stage every replacement before touching any target. Validation and temp
+    // file creation failures therefore leave all original files unchanged.
+    let mut commits = Vec::with_capacity(planned.len());
     for operation in planned {
         match operation {
             Planned::Write { path, content } => {
-                write_atomic(Path::new(&path), &content, nofollow, true)?;
+                commits.push(Commit::Replace(stage_atomic(
+                    Path::new(&path),
+                    &content,
+                    nofollow,
+                    true,
+                )?));
             }
             Planned::Edit { path, content } => {
-                write_atomic(Path::new(&path), &content, nofollow, false)?;
+                commits.push(Commit::Replace(stage_atomic(
+                    Path::new(&path),
+                    &content,
+                    nofollow,
+                    false,
+                )?));
             }
             Planned::Delete { path } => {
                 let target = Path::new(&path);
                 let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
                 let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
                 let dir = open_dir(parent, nofollow)?;
-                let raw = c_name(name)?;
-                if unsafe { unlinkat(dir.as_raw_fd(), raw.as_ptr(), AT_FDCWD_NO_FLAGS) } != 0 {
+                commits.push(Commit::Delete {
+                    dir,
+                    name: c_name(name)?,
+                });
+            }
+        }
+    }
+    for commit in commits {
+        match commit {
+            Commit::Replace(staged) => staged.commit()?,
+            Commit::Delete { dir, name } => {
+                if unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), AT_FDCWD_NO_FLAGS) } != 0 {
                     return Err(io::Error::last_os_error());
                 }
             }
@@ -482,28 +548,7 @@ fn main() {
 }
 
 fn run() -> io::Result<()> {
-    let mut args = env::args().skip(1);
-    let name = args.next().ok_or(io::ErrorKind::InvalidInput)?;
-    let flags = args
-        .next()
-        .ok_or(io::ErrorKind::InvalidInput)?
-        .parse()
-        .map_err(|_| io::ErrorKind::InvalidInput)?;
-    let output_limit = args
-        .next()
-        .ok_or(io::ErrorKind::InvalidInput)?
-        .parse::<u64>()
-        .map_err(|_| io::ErrorKind::InvalidInput)?;
-    while let Some(resource) = args.next() {
-        let limit = args
-            .next()
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .parse::<u64>()
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
-        if unsafe { setrlimit64(resource.parse().unwrap(), [limit, limit].as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    let (name, flags, output_limit) = worker_setup::configure()?;
     if name == "bash-session" {
         return bash_session(output_limit);
     }

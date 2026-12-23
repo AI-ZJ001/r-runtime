@@ -70,8 +70,45 @@ class RuntimeTests(unittest.TestCase):
                     r_runtime.Runtime(provider="openai", model=model)
             with self.assertRaises(ValueError):
                 r_runtime.Runtime(provider="unknown")
-            with self.assertRaisesRegex(RuntimeError, "DEEPSEEK_API_KEY"):
+            with self.assertRaisesRegex(r_runtime.ModelError, "DEEPSEEK_API_KEY") as caught:
                 r_runtime.Runtime()
+            self.assertEqual(caught.exception.code, "model_configuration")
+            self.assertIsNone(caught.exception.status_code)
+
+    @patch.dict(os.environ, {"DEEPSEEK_MODEL": "env-model", "OPENAI_API_KEY": "env-key"}, clear=True)
+    def test_provider_options_are_private_and_do_not_change_environment(self):
+        url = "http://127.0.0.1:8000/v1"
+        key = "distinctive-dummy-credential"
+        before = dict(os.environ)
+        with patch.object(r_runtime, "_native", create=True) as native:
+            runtime = r_runtime.Runtime(base_url=url, api_key=key)
+            call = native.NativeRuntime.call_args
+            self.assertEqual(call.kwargs["api_key"], key)
+            self.assertEqual(call.kwargs["base_url"], url)
+            self.assertEqual(json.loads(call.args[0])["model"], "env-model")
+            self.assertNotIn(key, repr(call.args))
+            self.assertNotIn(url, repr(call.args))
+            self.assertNotIn(key, repr(runtime))
+            r_runtime.Runtime(provider="openai", model="x", base_url=url, api_key="")
+            self.assertEqual(native.NativeRuntime.call_args.kwargs["api_key"], "")
+            self.assertEqual(dict(os.environ), before)
+            with self.assertRaisesRegex(r_runtime.ModelError, "OPENAI_API_KEY") as caught:
+                r_runtime.Runtime(provider="openai", model="x", api_key="")
+            self.assertEqual(caught.exception.code, "model_configuration")
+            self.assertIsNone(caught.exception.status_code)
+
+    def test_provider_option_validation(self):
+        with patch.object(r_runtime, "_native", create=True) as native:
+            for field in ("base_url", "api_key"):
+                with self.subTest(field=field):
+                    with self.assertRaisesRegex(TypeError, field):
+                        r_runtime.Runtime(**{field: 42})
+                    with self.assertRaisesRegex(ValueError, field) as caught:
+                        r_runtime.Runtime(**{field: "private\0value"})
+                    self.assertNotIn("private", str(caught.exception))
+                    with self.assertRaisesRegex(ValueError, "adapter"):
+                        r_runtime.Runtime(model=object(), **{field: ""})
+            native.NativeRuntime.assert_not_called()
 
     @patch.dict(os.environ, {"DEEPSEEK_API_KEY": "d-key", "OPENAI_API_KEY": "o-key"}, clear=True)
     def test_fallback_provider_list_validation_and_forwarding(self):
@@ -96,13 +133,14 @@ class RuntimeTests(unittest.TestCase):
             patch.dict(os.environ, {"DEEPSEEK_API_KEY": "d-key"}, clear=True),
             patch.object(r_runtime, "_native", create=True),
         ):
-            with self.assertRaisesRegex(RuntimeError, "OPENAI_API_KEY"):
+            with self.assertRaisesRegex(r_runtime.ModelError, "OPENAI_API_KEY") as caught:
                 r_runtime.Runtime(provider=entries)
+            self.assertEqual(caught.exception.code, "model_configuration")
         with (
             patch.dict(os.environ, {"OPENAI_API_KEY": "o-key"}, clear=True),
             patch.object(r_runtime, "_native", create=True),
         ):
-            with self.assertRaisesRegex(RuntimeError, "DEEPSEEK_API_KEY"):
+            with self.assertRaisesRegex(r_runtime.ModelError, "DEEPSEEK_API_KEY"):
                 r_runtime.Runtime(provider=entries)
 
     def test_warm_pool_and_session_options_are_validated_and_forwarded(self):
@@ -135,6 +173,38 @@ class RuntimeTests(unittest.TestCase):
             runtime = r_runtime.Runtime(model=object(), bash_sessions=("work",))
             self.assertTrue(asyncio.run(runtime.close_bash_session("work")))
             native.NativeRuntime.return_value.close_bash_session.assert_awaited_once_with("work")
+
+    def test_aclose_and_async_context_manager(self):
+        async def exercise():
+            with patch.object(r_runtime, "_native", create=True) as native:
+                aclose = AsyncMock(return_value=None)
+                native.NativeRuntime.return_value.aclose = aclose
+                async with r_runtime.Runtime(model=object()) as runtime:
+                    self.assertIsInstance(runtime, r_runtime.Runtime)
+                    aclose.assert_not_called()
+                aclose.assert_awaited_once_with()
+                await runtime.aclose()
+                self.assertEqual(aclose.await_count, 2)
+
+                aclose.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    async with r_runtime.Runtime(model=object()):
+                        raise RuntimeError("boom")
+                aclose.assert_awaited_once_with()
+
+        asyncio.run(exercise())
+
+    def test_messages_rejects_string_input(self):
+        async def exercise():
+            with patch.object(r_runtime, "_native", create=True):
+                runtime = r_runtime.Runtime(model=object())
+                with self.assertRaisesRegex(ValueError, "iterable of message dicts"):
+                    await runtime.run("next", messages="not-a-list")
+                with self.assertRaisesRegex(ValueError, "iterable of message dicts"):
+                    async for _ in runtime.stream("next", messages="not-a-list"):
+                        pass
+
+        asyncio.run(exercise())
 
     def test_stream_does_not_accept_resume_parameter(self):
         with patch.object(r_runtime, "_native", create=True):

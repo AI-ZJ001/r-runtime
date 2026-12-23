@@ -1143,13 +1143,11 @@ name = "r-runtime-sandbox"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "globset",
- "ignore",
  "libc",
  "r-runtime-model",
  "r-runtime-protocol",
+ "r-runtime-search",
  "r-runtime-tools",
- "regex",
  "seccompiler",
  "serde",
  "serde_json",
@@ -1159,6 +1157,17 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "r-runtime-search"
+version = "0.1.0"
+dependencies = [
+ "globset",
+ "ignore",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

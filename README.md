@@ -111,8 +111,24 @@ The native DeepSeek client reads `DEEPSEEK_BASE_URL` and `DEEPSEEK_MODEL`
 (defaults `https://api.deepseek.com` and `deepseek-flash`). For OpenAI Chat
 Completions, set `OPENAI_API_KEY` and pass `provider="openai", model="your-model-name"`
 to `Runtime`. `OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`.
+Native clients are also available for OpenAI Responses API
+(`provider="openai_responses"`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`,
+`OPENAI_MODEL` default `gpt-4.1-mini`), Anthropic Messages (`provider="anthropic"`,
+`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` default `https://api.anthropic.com`,
+`ANTHROPIC_MODEL` default `claude-sonnet-4-5`) and Gemini GenerateContent SSE
+(`provider="gemini"`, `GEMINI_API_KEY`, `GEMINI_BASE_URL` default
+`https://generativelanguage.googleapis.com`, `GEMINI_MODEL` default `gemini-2.5-flash`).
 Choose a model supporting streamed tool calls. To use your own SDK, pass
 a `ModelAdapter` as `model`, as in the local example.
+
+For native providers, `Runtime(base_url=..., api_key=...)` overrides the
+corresponding environment settings for that instance. Each option defaults
+to `None`, which keeps the environment setting. Overrides apply to **every**
+entry in a fallback list. Python adapters reject these options. Retrieve keys
+from a secret manager and keep them out of source and logs. The native client
+keeps credentials in process for authentication and excludes them from
+`event_log`. A missing required key or invalid endpoint raises
+`ModelError` with `code="model_configuration"` and `status_code=None`.
 
 Use `await runtime.run(prompt)` in an existing asyncio loop. For live
 updates, iterate over `runtime.stream(prompt)` with `async for`. A model
@@ -138,7 +154,7 @@ async for event in runtime.stream(
         history = event.data["messages"]
         print(event.data["text"], event.data["usage"])
     elif event.type == "run_failed":
-        raise RuntimeError(event.data["message"])
+        raise RuntimeError(f"{event.data['code']}: {event.data['message']}")
 ```
 
 `RunResult` and `run_completed` return the retained history after compaction
@@ -159,7 +175,9 @@ OPENAI_API_KEY='' OPENAI_BASE_URL=http://127.0.0.1:18080/v1 \
 
 For OpenAI endpoints on `127.0.0.1`, `localhost` or `[::1]`, the native client
 bypasses proxies and accepts an empty or missing key. A configured key is
-still sent. Set `include_usage=True` to request token counts. A server's
+still sent. To suppress an inherited key for one runtime, use
+`Runtime(provider="openai", model="local", base_url="http://127.0.0.1:18080/v1", api_key="")`.
+Set `include_usage=True` to request token counts. A server's
 `reasoning_content` appears in separate `reasoning_delta` events.
 
 ## Choose where tools run
@@ -167,7 +185,7 @@ still sent. Set `include_usage=True` to request token counts. A server's
 | Registration | Where it runs | When to use it |
 | --- | --- | --- |
 | `@tool` or `PythonTool` | Fresh Linux sandbox per invocation | Importable functions with limited access to files and the network |
-| `builtin_tools` | Linux sandbox for Bash and file operations, host Rust for search | Bash, files and search without Python tool modules |
+| `builtin_tools` | Linux sandbox for Bash and file operations, host or sandbox for search | Bash, files and search without Python tool modules |
 | `McpServer` | Unsandboxed local process or remote service | A trusted server with existing tools |
 | `HostTool(fn, trusted=True)` | Unsandboxed in your Python process | Reviewed callbacks that need live application state |
 
@@ -207,23 +225,30 @@ from r_runtime import Runtime, SandboxPolicy
 
 workspace = str(Path("workspace").resolve(strict=True))
 runtime = Runtime(
-    builtin_tools=("read_file", "list_dir"),
+    builtin_tools=("read_file", "list_dir", "grep", "glob"),
+    builtin_search_mode="sandbox",
     builtin_sandbox=SandboxPolicy(read_roots=(workspace,)),
 )
 ```
 
 Use absolute paths. Grant `write_roots` for `write_file`, `edit_file` and
-`apply_patch`. A patch can change several files in one call, but earlier
-changes can persist if a later operation fails. Enabling `bash` allows
-commands to write to any writable mount even when file tools are disabled.
+`apply_patch` (`write_roots` already grants read access, so do not repeat the
+same path in `read_roots`). `apply_patch` validates and stages every replacement before
+committing them, but earlier changes can still persist if a later rename or
+delete fails. Enabling `bash` allows commands to write to any writable mount
+even when file tools are disabled.
 
-`read_file`, `list_dir`, `grep` and `glob` can run concurrently. Searches run
-in the host Rust process under granted roots. `grep` reads text files and
-`glob` matches paths, including names of binary files.
+`read_file`, `list_dir`, `grep` and `glob` can run concurrently. By default,
+`builtin_search_mode="host"` runs both searches in the host Rust process.
+Set `builtin_search_mode="sandbox"` as above to run them in bubblewrap with
+the same policy as file tools. Sandbox failures return tool errors without
+retrying on the host. Both modes search under granted roots. `grep` reads
+text files and `glob` matches paths, including names of binary files.
 
 See [built-in arguments and return values](docs/architecture.md#built-in-tools)
 for pagination, one-shot worker prewarming, named Bash sessions, optional
-cgroup v2 limits and redacted event logs.
+cgroup v2 limits, redacted event logs and explicit cleanup via
+`async with Runtime(...) as runtime:` / `await runtime.aclose()`.
 
 ### Mount an MCP server
 

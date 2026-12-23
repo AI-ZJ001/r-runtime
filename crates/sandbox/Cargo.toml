@@ -17,9 +17,7 @@ tokio-util.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 tempfile = "3"
-ignore = "0.4"
-globset = "0.4"
-regex = "1"
+r-runtime-search = { path = "../search" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

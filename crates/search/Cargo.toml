@@ -1,0 +1,12 @@
+[package]
+name = "r-runtime-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ignore = "0.4"
+globset = "0.4"
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true

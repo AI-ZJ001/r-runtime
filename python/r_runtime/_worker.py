@@ -8,7 +8,7 @@ import resource
 import sys
 from typing import Any
 
-from .tools import _DecoratedTool
+from .tools import _DecoratedTool, _coerce_arguments, _to_json_value
 
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESULT_BYTES = 4 * 1024 * 1024
@@ -69,9 +69,11 @@ async def _invoke(request: dict[str, Any]) -> dict[str, Any]:
             arguments = request["arguments"]
             if not isinstance(arguments, dict):
                 raise TypeError("tool arguments must be a JSON object")
-            result = tool(**arguments)
+            coerced = _coerce_arguments(tool, arguments)
+            result = tool(**coerced)
             if hasattr(result, "__await__"):
                 result = await result
+            result = _to_json_value(result)
         encoded = json.dumps(
             _response(call_id, value=result),
             ensure_ascii=False,

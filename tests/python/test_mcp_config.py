@@ -26,6 +26,8 @@ class McpConfigTests(unittest.TestCase):
                         {"command": "x", "allow_tools": "all"},
                         {"command": "x", "allow_tools": [1]},
                         {"command": "x", "deny_tools": "all"},
+                        {"command": "x", "parallel_safe_tools": "one"},
+                        {"command": "x", "parallel_safe_tools": ["bad\0name"]},
                         {"command": "x", "tool_timeouts_ms": {"one": 600001}},
                         {"command": "x", "tool_timeouts_ms": {"one": 0}},
                         {"command": "x", "tool_timeouts_ms": {"one": True}},
@@ -35,6 +37,18 @@ class McpConfigTests(unittest.TestCase):
         for name in ("", "a__b", "a/b", "a" * 121):
             with self.assertRaises(ValueError):
                 McpServer(name, "test")
+
+    def test_names_must_be_nonblank_and_nul_free_but_argv_can_be_empty(self):
+        self.assertEqual(McpServer("s", "cmd", args=["", " "]).args, ("", " "))
+        for name in ("", " \t", "a\0b"):
+            for field in ("allow_tools", "deny_tools", "parallel_safe_tools", "tool_timeouts_ms"):
+                values = {name: 100} if field == "tool_timeouts_ms" else (name,)
+                with self.subTest(field=field, name=name), self.assertRaisesRegex(ValueError, field):
+                    McpServer("s", "cmd", **{field: values})
+            with patch.object(r_runtime, "_native", create=True):
+                for field in ("allow_mcp_servers", "deny_mcp_servers"):
+                    with self.subTest(field=field, name=name), self.assertRaisesRegex(ValueError, field):
+                        Runtime(model=object(), **{field: [name]})
 
     def test_server_filter_precedes_mount_and_deny_wins(self):
         servers = [McpServer(name, url="https://example.org/mcp") for name in "abc"]
@@ -57,6 +71,14 @@ class McpConfigTests(unittest.TestCase):
                            {"allow_mcp_servers": ["a", 1]}):
                 with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                     Runtime(model=object(), **kwargs)
+
+    def test_parallel_safe_tools_are_forwarded(self):
+        server = McpServer("test", "command", parallel_safe_tools=("echo.it", "search"))
+        with patch.object(r_runtime, "_native", create=True) as native:
+            Runtime(model=object(), mcp_servers=[server])
+            mounts = json.loads(native.NativeRuntime.call_args.kwargs["mcp_servers_json"])
+            self.assertEqual(mounts[0]["parallel_safe_tools"], ["echo.it", "search"])
+        self.assertEqual(McpServer("test", "command").parallel_safe_tools, ())
 
     def test_transport_parameters_are_private_in_repr(self):
         self.assertNotIn("private", repr(McpServer("a", "private", env={"x": "private"})))

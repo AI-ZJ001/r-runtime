@@ -5,7 +5,11 @@ use std::{fs, os::unix::fs::symlink, sync::Arc};
 
 fn scheduler(policy: SandboxPolicy) -> ToolScheduler {
     // Deliberately omit Python roots. No interpreter or import mount is required.
-    let executor = Arc::new(SandboxedPythonExecutor::new(SandboxConfig::new("", vec![])).unwrap());
+    scheduler_with_config(policy, SandboxConfig::new("", vec![]))
+}
+
+fn scheduler_with_config(policy: SandboxPolicy, config: SandboxConfig) -> ToolScheduler {
+    let executor = Arc::new(SandboxedPythonExecutor::new(config).unwrap());
     let mut scheduler =
         ToolScheduler::new(ToolRegistry::new(vec![]).unwrap(), executor.clone(), 1).unwrap();
     let names = [
@@ -316,39 +320,144 @@ async fn grep_and_glob_respect_grants_and_gitignore() {
     fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
     fs::create_dir(root.join("ignored")).unwrap();
     fs::write(root.join("ignored/skip.rs"), "hello ignored\n").unwrap();
-    let scheduler = scheduler(SandboxPolicy {
-        read_roots: vec![root.display().to_string()],
+    symlink(root.join("a.rs"), root.join("link.rs")).unwrap();
+    symlink(root.join("ignored"), root.join("linked-dir")).unwrap();
+    symlink("/etc", root.join("outside")).unwrap();
+    for mode in [BuiltinSearchMode::Host, BuiltinSearchMode::Sandbox] {
+        let mut config = SandboxConfig::new("", vec![]);
+        config.builtin_search_mode = mode;
+        let scheduler = scheduler_with_config(
+            SandboxPolicy {
+                read_roots: vec![root.display().to_string()],
+                ..SandboxPolicy::default()
+            },
+            config,
+        );
+        let results = scheduler
+            .execute_batch(
+                vec![
+                    request("grep", json!({"pattern": "^hello$", "path": root})),
+                    request(
+                        "grep",
+                        json!({"pattern": "hello", "path": root, "case_insensitive": true}),
+                    ),
+                    request("glob", json!({"pattern": "**/*.rs", "path": root})),
+                    request("grep", json!({"pattern": "x", "path": "/etc"})),
+                    request(
+                        "grep",
+                        json!({"pattern": "hello", "path": root.join("link.rs")}),
+                    ),
+                    request(
+                        "glob",
+                        json!({"pattern": "*", "path": root.join("outside")}),
+                    ),
+                    request(
+                        "glob",
+                        json!({"pattern": "*", "path": root.join("linked-dir")}),
+                    ),
+                    request("grep", json!({"pattern": "["})),
+                    request("glob", json!({"pattern": "["})),
+                    request(
+                        "grep",
+                        json!({"pattern": "hello", "path": root.join("missing")}),
+                    ),
+                    request("glob", json!({"pattern": "*", "path": "relative"})),
+                ],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let first = results[0].1.as_ref().unwrap();
+        let matches = first["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0]["path"].as_str().unwrap().ends_with("a.rs"));
+        assert_eq!(matches[0]["line"], 1);
+        assert_eq!(matches[0]["text"], "hello");
+        let insensitive = results[1].1.as_ref().unwrap()["matches"]
+            .as_array()
+            .unwrap();
+        assert_eq!(insensitive.len(), 2);
+        let paths = results[2].1.as_ref().unwrap()["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].as_str().unwrap().ends_with("a.rs"));
+        for (_, result) in &results[3..] {
+            assert!(
+                matches!(result, Err(ToolError::Execution { .. })),
+                "{mode:?} {result:?}"
+            );
+            let message = result.as_ref().unwrap_err().to_string();
+            assert!(message.contains("invalid argument:"), "{mode:?} {message}");
+            assert!(!message.contains("sandbox policy"), "{mode:?} {message}");
+        }
+        for (index, reason) in [
+            (4, "symbolic links"),
+            (6, "symbolic links"),
+            (7, "invalid regex"),
+            (8, "invalid glob"),
+            (9, "search path does not exist"),
+            (10, "expected an absolute path"),
+        ] {
+            let message = results[index].1.as_ref().unwrap_err().to_string();
+            assert!(message.contains(reason), "{mode:?} {message}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn default_search_skips_bwrap_and_sandbox_never_falls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("match.txt"), "needle").unwrap();
+    let policy = SandboxPolicy {
+        write_roots: vec![dir.path().display().to_string()],
         ..SandboxPolicy::default()
-    });
-    let results = scheduler
-        .execute_batch(
-            vec![
-                request("grep", json!({"pattern": "^hello$", "path": root})),
-                request(
-                    "grep",
-                    json!({"pattern": "hello", "path": root, "case_insensitive": true}),
-                ),
-                request("glob", json!({"pattern": "**/*.rs", "path": root})),
-                request("grep", json!({"pattern": "x", "path": "/etc"})),
-            ],
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let first = results[0].1.as_ref().unwrap();
-    let matches = first["matches"].as_array().unwrap();
-    assert_eq!(matches.len(), 1);
-    assert!(matches[0]["path"].as_str().unwrap().ends_with("a.rs"));
-    assert_eq!(matches[0]["line"], 1);
-    assert_eq!(matches[0]["text"], "hello");
-    let insensitive = results[1].1.as_ref().unwrap()["matches"]
-        .as_array()
-        .unwrap();
-    assert_eq!(insensitive.len(), 2);
-    let paths = results[2].1.as_ref().unwrap()["paths"].as_array().unwrap();
-    assert_eq!(paths.len(), 1);
-    assert!(paths[0].as_str().unwrap().ends_with("a.rs"));
-    assert!(results[3].1.is_err());
+    };
+    let run = |config| {
+        let scheduler = scheduler_with_config(policy.clone(), config);
+        async move {
+            scheduler
+                .execute_batch(
+                    vec![
+                        request("grep", json!({"pattern":"needle"})),
+                        request("glob", json!({"pattern":"match.txt"})),
+                    ],
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let mut config = SandboxConfig::new("", vec![]);
+    config.bwrap = Some(dir.path().join("missing-bwrap"));
+    let results = run(config.clone()).await;
+    assert_eq!(
+        results[0].1.as_ref().unwrap()["matches"][0]["text"],
+        "needle"
+    );
+    assert_eq!(
+        results[1].1.as_ref().unwrap()["paths"][0],
+        json!(dir.path().join("match.txt"))
+    );
+
+    for mut config in [config, fake_bwrap(dir.path(), "exit 1")] {
+        config.builtin_search_mode = BuiltinSearchMode::Sandbox;
+        for (_, result) in run(config).await {
+            assert!(
+                matches!(result, Err(ToolError::WorkerFailedToStart { .. })),
+                "{result:?}"
+            );
+        }
+    }
+    for script in [
+        r#"case "$*" in *--seccomp*) exit 127;; esac"#,
+        r#"case "$*" in *--seccomp*) cat >/dev/null; printf '\000' >&2; echo '{}';; esac"#,
+    ] {
+        let mut config = fake_bwrap(dir.path(), script);
+        config.builtin_search_mode = BuiltinSearchMode::Sandbox;
+        for (_, result) in run(config).await {
+            assert!(result.is_err(), "{result:?}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -423,4 +532,80 @@ async fn apply_patch_changes_multiple_files_and_validates_first() {
     assert!(results[1].1.is_err());
     assert!(!root.join("untouched.txt").exists());
     assert_eq!(fs::read_to_string(&keep).unwrap(), "one\nTWO\n");
+}
+
+#[tokio::test]
+async fn builtin_source_rejects_conflicting_read_and_write_roots_eagerly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().display().to_string();
+    let executor = Arc::new(SandboxedPythonExecutor::new(SandboxConfig::new("", vec![])).unwrap());
+    let err = BuiltinSource::new(
+        executor,
+        vec!["read_file".into()],
+        SandboxPolicy {
+            read_roots: vec![root.clone()],
+            write_roots: vec![root],
+            ..SandboxPolicy::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, ToolError::InvalidRegistration(_)));
+    assert!(
+        err.to_string()
+            .contains("write_roots already grants read access"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn builtin_source_close_reaps_persistent_bash_sessions_idempotently() {
+    let dir = tempfile::tempdir().unwrap();
+    let executor = Arc::new(SandboxedPythonExecutor::new(SandboxConfig::new("", vec![])).unwrap());
+    let source = Arc::new(
+        BuiltinSource::new_with_sessions(
+            executor,
+            vec!["bash".into()],
+            SandboxPolicy {
+                write_roots: vec![dir.path().display().to_string()],
+                ..SandboxPolicy::default()
+            },
+            vec!["work".into()],
+            60_000,
+        )
+        .unwrap(),
+    );
+    let mut scheduler = ToolScheduler::new(
+        ToolRegistry::new(vec![]).unwrap(),
+        Arc::new(SandboxedPythonExecutor::new(SandboxConfig::new("", vec![])).unwrap()),
+        2,
+    )
+    .unwrap();
+    scheduler.add_source(source.clone());
+    let results = scheduler
+        .execute_batch(
+            vec![request(
+                "bash",
+                json!({"session": "work", "command": "STATE=kept; echo -n $STATE"}),
+            )],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(results[0].1.as_ref().unwrap()["stdout"], "kept");
+    source.close().await;
+    source.close().await;
+    assert!(!source.close_bash_session("work").await);
+    let results = scheduler
+        .execute_batch(
+            vec![request(
+                "bash",
+                json!({"session": "work", "command": "echo -n $STATE"}),
+            )],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(results[0].1.as_ref().unwrap()["stdout"], "");
+    source.close().await;
 }

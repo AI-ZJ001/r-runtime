@@ -9,7 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from r_runtime import HostTool, McpServer, ModelEvent, PythonTool, Runtime
+from r_runtime import BudgetExceededError, HostTool, McpServer, ModelEvent, PythonTool, Runtime
 
 
 class Model:
@@ -126,8 +126,9 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         host = HostTool(lambda **kwargs: [context.get(), kwargs["key"]], trusted=True,
                         name="lookup", description="Look up a key",
                         input_schema={"type": "object", "required": ["key"]})
-        with self.assertRaises(RuntimeError) as caught:
+        with self.assertRaises(BudgetExceededError) as caught:
             await Runtime(model=model, tools=[host], max_tool_calls=1).run("test")
+        self.assertEqual(caught.exception.code, "tool_call_limit")
         self.assertEqual(model.catalog, [{"name": "lookup", "description": "Look up a key",
                                           "parameters": host.input_schema}])
         context.set("current")

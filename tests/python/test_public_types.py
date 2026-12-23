@@ -1,4 +1,6 @@
 import unittest
+from inspect import signature
+from unittest.mock import patch
 from pathlib import Path
 
 import r_runtime
@@ -20,12 +22,27 @@ def fixture_function(source: str, name: str | None = None, module: str = "fixtur
 
 
 class PublicApiTests(unittest.TestCase):
+    def test_builtin_search_mode(self):
+        parameter = signature(r_runtime.Runtime).parameters["builtin_search_mode"]
+        self.assertEqual(parameter.default, "host")
+        self.assertEqual(parameter.kind, parameter.KEYWORD_ONLY)
+        with patch.object(r_runtime, "_native", create=True) as native:
+            for mode in ("host", "sandbox"):
+                r_runtime.Runtime(model=object(), builtin_search_mode=mode)
+                self.assertEqual(native.NativeRuntime.call_args.kwargs["builtin_search_mode"], mode)
+            for invalid in ("auto", "HOST", "", None, 1):
+                with self.assertRaisesRegex(ValueError, "builtin_search_mode.*host.*sandbox"):
+                    r_runtime.Runtime(builtin_search_mode=invalid)
+
     def test_frozen_exports(self):
         expected = {
-            "HostTool",
-            "McpServer", "ModelAdapter", "ModelError", "ModelEvent", "ModelRequest",
-            "PythonTool", "RRuntimeError", "RunResult", "Runtime", "RuntimeEvent",
-            "SandboxError", "SandboxPolicy", "ToolError", "ToolRegistrationError",
+            "BudgetExceededError", "HostTool", "InMemorySessionStore",
+            "JsonFileSessionStore", "McpServer", "ModelAdapter", "ModelError",
+            "ModelEvent", "ModelRequest", "PythonTool", "RRuntimeError",
+            "RunCancelledError", "RunResult", "Runtime", "RuntimeEvent",
+            "SQLiteSessionStore", "SandboxError", "SandboxPolicy",
+            "SessionStore", "StoredSession", "ToolError",
+            "ToolRegistrationError",
         }
         self.assertCountEqual(r_runtime.__all__, expected | {"tool"})
         self.assertTrue(callable(r_runtime.tool))
@@ -34,6 +51,10 @@ class PublicApiTests(unittest.TestCase):
             value = getattr(r_runtime, name)
             self.assertIsInstance(value, type)
             self.assertFalse(value.__module__.startswith("r_runtime._"))
+
+    def test_runtime_lifecycle_methods(self):
+        for method in ("aclose", "__aenter__", "__aexit__"):
+            self.assertTrue(callable(getattr(r_runtime.Runtime, method)))
 
 
 class SandboxPolicyTests(unittest.TestCase):
@@ -53,6 +74,25 @@ class SandboxPolicyTests(unittest.TestCase):
             SandboxPolicy(read_roots=("workspace",))
         with self.assertRaises(ValueError):
             SandboxPolicy(timeout_ms=0)
+
+    def test_rejects_conflicting_read_and_write_roots_eagerly(self):
+        import tempfile
+        with self.assertRaisesRegex(ValueError, "write_roots already grants read access"):
+            SandboxPolicy(read_roots=("/tmp/workspace",), write_roots=("/tmp/workspace",))
+        with self.assertRaisesRegex(ValueError, "write_roots already grants read access"):
+            SandboxPolicy(read_roots=("/tmp/workspace/",), write_roots=("/tmp/./workspace",))
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, "real")
+            target.mkdir()
+            alias = Path(root, "alias")
+            alias.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "write_roots already grants read access"):
+                SandboxPolicy(read_roots=(str(alias),), write_roots=(str(target),))
+            # A read-only child nested inside a writable parent remains valid.
+            protected = target / "protected"
+            protected.mkdir()
+            policy = SandboxPolicy(read_roots=(str(protected),), write_roots=(str(target),))
+            self.assertEqual(policy.read_roots, (str(protected),))
 
 
 class PythonToolTests(unittest.TestCase):

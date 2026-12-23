@@ -13,9 +13,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
+mod anthropic;
+mod gemini;
+mod openai_responses;
+
+pub use anthropic::AnthropicProvider;
+pub use gemini::GeminiProvider;
+pub use openai_responses::OpenAiResponsesProvider;
+
 const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 const DEFAULT_MODEL: &str = "deepseek-flash";
-const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 
 pub type ModelResult<T> = Result<T, ModelError>;
@@ -34,6 +42,24 @@ pub enum ModelError {
 }
 
 impl ModelError {
+    /// Stable error code exposed to SDK callers and run_failed events.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Configuration(_) => "model_configuration",
+            Self::Http { .. } => "model_http",
+            Self::Transport(_) => "model_transport",
+            Self::Protocol(_) => "model_protocol",
+        }
+    }
+
+    /// Provider HTTP status for HTTP failures; `None` for other variants.
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
     /// Network failures and transient provider responses can be retried safely
     /// before any streamed output is delivered.
     pub fn is_retryable(&self) -> bool {
@@ -299,11 +325,24 @@ impl fmt::Debug for OpenAIProvider {
 impl DeepSeekProvider {
     /// Reads DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, and DEEPSEEK_MODEL.
     pub fn from_env() -> ModelResult<Self> {
-        let api_key = std::env::var("DEEPSEEK_API_KEY")
-            .map_err(|_| ModelError::Configuration("DEEPSEEK_API_KEY is not set".into()))?;
-        let base_url =
-            std::env::var("DEEPSEEK_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
         let model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
+        Self::from_env_with_overrides(model, None, None)
+    }
+
+    /// Use the resolved model and read only omitted connection settings from the environment.
+    pub fn from_env_with_overrides(
+        model: impl Into<String>,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> ModelResult<Self> {
+        let api_key = api_key
+            .map(str::to_owned)
+            .or_else(|| std::env::var("DEEPSEEK_API_KEY").ok())
+            .ok_or_else(|| ModelError::Configuration("DEEPSEEK_API_KEY is not set".into()))?;
+        let base_url = base_url
+            .map(str::to_owned)
+            .or_else(|| std::env::var("DEEPSEEK_BASE_URL").ok())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
         Self::new(api_key, base_url, model)
     }
 
@@ -355,9 +394,23 @@ impl ModelProvider for OpenAIProvider {
 
 impl OpenAIProvider {
     pub fn from_env(model: impl Into<String>) -> ModelResult<Self> {
-        let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-        let base_url = std::env::var("OPENAI_BASE_URL")
-            .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
+        Self::from_env_with_overrides(model, None, None)
+    }
+
+    /// An explicit empty key suppresses environment credentials for loopback endpoints.
+    pub fn from_env_with_overrides(
+        model: impl Into<String>,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> ModelResult<Self> {
+        let api_key = api_key
+            .map(str::to_owned)
+            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+            .unwrap_or_default();
+        let base_url = base_url
+            .map(str::to_owned)
+            .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+            .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
         Self::new(api_key, base_url, model)
     }
 
@@ -367,41 +420,17 @@ impl OpenAIProvider {
         model: impl Into<String>,
     ) -> ModelResult<Self> {
         let api_key = api_key.into();
-        let base_url = base_url.as_ref().trim_end_matches('/');
+        let base_url = base_url.as_ref();
         let model = model.into();
         if model.trim().is_empty() {
             return Err(ModelError::Configuration("model name is empty".into()));
         }
-        let endpoint = Url::parse(&format!("{base_url}/chat/completions"))
-            .map_err(|_| ModelError::Configuration("invalid base URL".into()))?;
-        if !matches!(endpoint.scheme(), "http" | "https")
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-        {
-            return Err(ModelError::Configuration(
-                "base URL must be an http(s) URL without credentials, query, or fragment".into(),
-            ));
-        }
-        let local = matches!(
-            endpoint.host_str(),
-            Some("localhost" | "127.0.0.1" | "[::1]")
-        );
-        let api_key = (!api_key.trim().is_empty()).then_some(api_key);
-        let mut client = reqwest::Client::builder();
-        if local {
-            client = client
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none());
-        } else if api_key.is_none() {
-            return Err(ModelError::Configuration(
-                "OPENAI_API_KEY is required for non-loopback endpoints".into(),
-            ));
-        }
-        let client = client
-            .build()
-            .map_err(|err| ModelError::Configuration(err.to_string()))?;
+        let mut endpoint = parse_base_url(base_url)?;
+        endpoint.set_path(&format!(
+            "{}/chat/completions",
+            endpoint.path().trim_end_matches('/')
+        ));
+        let (client, api_key) = build_http_client(&endpoint, api_key, "OPENAI_API_KEY")?;
         Ok(Self {
             client,
             endpoint,
@@ -436,10 +465,7 @@ impl OpenAIProvider {
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            let mut message = read_error_body(response).await;
-            if let Some(key) = &self.api_key {
-                message = message.replace(key, "[REDACTED]");
-            }
+            let message = redact_secret(read_error_body(response).await, self.api_key.as_deref());
             return Err(ModelError::Http { status, message });
         }
 
@@ -501,8 +527,14 @@ fn apply_completion_data(
     finish_reason: &mut Option<String>,
     usage: &mut Option<TokenUsage>,
 ) -> ModelResult<Vec<ModelEvent>> {
-    let parsed: CompletionChunk = serde_json::from_str(data)
-        .map_err(|err| ModelError::Protocol(format!("invalid SSE JSON: {err}")))?;
+    // Type errors can quote arbitrary provider values, including echoed credentials.
+    let parsed: CompletionChunk = serde_json::from_str(data).map_err(|err| {
+        ModelError::Protocol(format!(
+            "invalid SSE JSON at line {} column {}",
+            err.line(),
+            err.column()
+        ))
+    })?;
     if let Some(error) = parsed.error {
         let message = if ModelError::looks_like_context_limit(&error.to_string()) {
             "context length exceeded"
@@ -573,7 +605,58 @@ impl ModelProvider for MockModelProvider {
     }
 }
 
-fn validate_request(request: &ModelRequest) -> ModelResult<()> {
+pub(crate) fn parse_base_url(base_url: &str) -> ModelResult<Url> {
+    let endpoint =
+        Url::parse(base_url).map_err(|_| ModelError::Configuration("invalid base URL".into()))?;
+    if !matches!(endpoint.scheme(), "http" | "https")
+        || endpoint.port() == Some(0)
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return Err(ModelError::Configuration(
+            "base URL must be an http(s) URL without credentials, port zero, query, or fragment"
+                .into(),
+        ));
+    }
+    Ok(endpoint)
+}
+
+pub(crate) fn build_http_client(
+    endpoint: &Url,
+    api_key: String,
+    env_var: &str,
+) -> ModelResult<(reqwest::Client, Option<String>)> {
+    let local = matches!(
+        endpoint.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]")
+    );
+    let api_key = (!api_key.trim().is_empty()).then_some(api_key);
+    let mut client = reqwest::Client::builder();
+    if local {
+        client = client
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+    } else if api_key.is_none() {
+        return Err(ModelError::Configuration(format!(
+            "{env_var} is required for non-loopback endpoints"
+        )));
+    }
+    let client = client
+        .build()
+        .map_err(|err| ModelError::Configuration(err.to_string()))?;
+    Ok((client, api_key))
+}
+
+pub(crate) fn redact_secret(text: String, api_key: Option<&str>) -> String {
+    match api_key {
+        Some(key) if !key.is_empty() => text.replace(key, "[REDACTED]"),
+        _ => text,
+    }
+}
+
+pub(crate) fn validate_request(request: &ModelRequest) -> ModelResult<()> {
     if request.messages.is_empty() {
         return Err(ModelError::Protocol("messages must not be empty".into()));
     }
@@ -689,7 +772,7 @@ fn request_body(request: &ModelRequest, default_model: &str) -> Value {
     body
 }
 
-async fn read_error_body(response: reqwest::Response) -> String {
+pub(crate) async fn read_error_body(response: reqwest::Response) -> String {
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -707,15 +790,38 @@ async fn read_error_body(response: reqwest::Response) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SseEvent {
+    pub(crate) event: Option<String>,
+    pub(crate) data: String,
+}
+
 #[derive(Default)]
-struct SseDecoder {
+pub(crate) struct SseDecoder {
     buffer: Vec<u8>,
+    event: Option<String>,
     data: Vec<String>,
     event_bytes: usize,
 }
 
 impl SseDecoder {
-    fn push(&mut self, chunk: &[u8]) -> ModelResult<Vec<String>> {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> ModelResult<Vec<String>> {
+        Ok(self
+            .push_events(chunk)?
+            .into_iter()
+            .map(|item| item.data)
+            .collect())
+    }
+
+    pub(crate) fn finish(&mut self) -> ModelResult<Vec<String>> {
+        Ok(self
+            .finish_events()?
+            .into_iter()
+            .map(|item| item.data)
+            .collect())
+    }
+
+    pub(crate) fn push_events(&mut self, chunk: &[u8]) -> ModelResult<Vec<SseEvent>> {
         self.buffer.extend_from_slice(chunk);
         if self.buffer.len() > MAX_SSE_EVENT_BYTES && !self.buffer.contains(&b'\n') {
             return Err(ModelError::Protocol("SSE line exceeds size limit".into()));
@@ -735,17 +841,20 @@ impl SseDecoder {
         Ok(events)
     }
 
-    fn finish(&mut self) -> ModelResult<Vec<String>> {
+    pub(crate) fn finish_events(&mut self) -> ModelResult<Vec<SseEvent>> {
         let mut events = Vec::new();
         if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
+            let mut line = std::mem::take(&mut self.buffer);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
             self.process_line(&line, &mut events)?;
         }
         self.dispatch(&mut events);
         Ok(events)
     }
 
-    fn process_line(&mut self, line: &[u8], events: &mut Vec<String>) -> ModelResult<()> {
+    fn process_line(&mut self, line: &[u8], events: &mut Vec<SseEvent>) -> ModelResult<()> {
         if line.len() > MAX_SSE_EVENT_BYTES {
             return Err(ModelError::Protocol("SSE line exceeds size limit".into()));
         }
@@ -759,27 +868,44 @@ impl SseDecoder {
         let Some(colon) = line.iter().position(|byte| *byte == b':') else {
             return Ok(());
         };
-        if &line[..colon] != b"data" {
-            return Ok(());
-        }
+        let field = &line[..colon];
         let mut value = &line[colon + 1..];
         if value.first() == Some(&b' ') {
             value = &value[1..];
         }
-        self.event_bytes += value.len();
-        if self.event_bytes > MAX_SSE_EVENT_BYTES {
-            return Err(ModelError::Protocol("SSE event exceeds size limit".into()));
+        match field {
+            b"event" => {
+                self.event_bytes += value.len();
+                if self.event_bytes > MAX_SSE_EVENT_BYTES {
+                    return Err(ModelError::Protocol("SSE event exceeds size limit".into()));
+                }
+                self.event =
+                    Some(String::from_utf8(value.to_vec()).map_err(|_| {
+                        ModelError::Protocol("SSE event is not valid UTF-8".into())
+                    })?);
+            }
+            b"data" => {
+                self.event_bytes += value.len();
+                if self.event_bytes > MAX_SSE_EVENT_BYTES {
+                    return Err(ModelError::Protocol("SSE event exceeds size limit".into()));
+                }
+                self.data.push(
+                    String::from_utf8(value.to_vec())
+                        .map_err(|_| ModelError::Protocol("SSE data is not valid UTF-8".into()))?,
+                );
+            }
+            _ => {}
         }
-        self.data.push(
-            String::from_utf8(value.to_vec())
-                .map_err(|_| ModelError::Protocol("SSE data is not valid UTF-8".into()))?,
-        );
         Ok(())
     }
 
-    fn dispatch(&mut self, events: &mut Vec<String>) {
+    fn dispatch(&mut self, events: &mut Vec<SseEvent>) {
+        let event = self.event.take();
         if !self.data.is_empty() {
-            events.push(std::mem::take(&mut self.data).join("\n"));
+            events.push(SseEvent {
+                event,
+                data: std::mem::take(&mut self.data).join("\n"),
+            });
         }
         self.event_bytes = 0;
     }
@@ -910,6 +1036,19 @@ mod tests {
     }
 
     #[test]
+    fn malformed_sse_does_not_echo_sensitive_values_in_errors() {
+        let error = apply_completion_data(
+            r#"{"choices":"distinctive-dummy-credential"}"#,
+            &mut BTreeMap::new(),
+            &mut None,
+            &mut None,
+        )
+        .unwrap_err();
+        assert!(!error.to_string().contains("distinctive-dummy-credential"));
+        assert!(error.to_string().contains("invalid SSE JSON"));
+    }
+
+    #[test]
     fn sse_decoder_handles_chunk_boundaries_and_keepalives() {
         let mut decoder = SseDecoder::default();
         assert!(decoder
@@ -951,6 +1090,22 @@ mod tests {
                 arguments: "{\"path\":\"a.txt\"}".into(),
             }
         );
+    }
+
+    #[test]
+    fn provider_overrides_use_the_resolved_model_and_explicit_credentials() {
+        let url = Some("http://127.0.0.1:18080/v1/");
+        let openai = OpenAIProvider::from_env_with_overrides("local", url, Some("")).unwrap();
+        assert!(openai.api_key.is_none());
+        assert_eq!(openai.endpoint.path(), "/v1/chat/completions");
+        let deepseek =
+            DeepSeekProvider::from_env_with_overrides("custom", url, Some("test-key")).unwrap();
+        assert_eq!(deepseek.model(), "custom");
+        assert_eq!(deepseek.0.endpoint, openai.endpoint);
+        assert!(!format!("{deepseek:?}").contains("test-key"));
+        let error = DeepSeekProvider::from_env_with_overrides("custom", url, Some("")).unwrap_err();
+        assert_eq!(error.code(), "model_configuration");
+        assert_eq!(error.status_code(), None);
     }
 
     #[test]
@@ -1202,8 +1357,10 @@ mod tests {
         }
     }
 
+    type FailoverLog = Arc<Mutex<Vec<ProviderFailover>>>;
+
     fn failover_recorder() -> (
-        Arc<Mutex<Vec<ProviderFailover>>>,
+        FailoverLog,
         impl Fn(ProviderFailover) -> BoxFuture<'static, ModelResult<()>> + Send + Sync,
     ) {
         let events = Arc::new(Mutex::new(Vec::new()));

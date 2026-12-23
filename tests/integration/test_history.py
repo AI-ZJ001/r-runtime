@@ -1,6 +1,6 @@
 import unittest
 
-from r_runtime import ModelEvent, Runtime
+from r_runtime import ModelError, ModelEvent, Runtime
 
 
 USAGE = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
@@ -86,5 +86,53 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.messages[:-2], prior[-2:])
         system = {"role": "system", "content": "old"}
         for invalid in [prior[:1], prior[:2], prior[:3], prior[1:], [system, system]]:
-            with self.assertRaisesRegex(RuntimeError, "message history"):
+            with self.assertRaisesRegex(ValueError, "message history") as caught:
                 await runtime.run("current", messages=invalid)
+            self.assertNotIsInstance(caught.exception, ModelError)
+
+    async def test_malformed_caller_messages_raise_clear_secret_safe_value_error(self):
+        class Adapter:
+            async def stream(self, request):
+                yield ModelEvent.text_delta("ok")
+                yield ModelEvent.completed()
+
+        runtime = Runtime(model=Adapter())
+        cases = (
+            ([{"role": "user"}], ("messages[0]", "content")),
+            ([{"role": "user", "content": "secret-unfinished"}], ("messages[0]", "incomplete turn")),
+            ([{"role": "narrator", "content": "secret-hi"}], ("messages[0]", "invalid role")),
+            ([{"content": "secret-no-role"}], ("messages[0]", "missing 'role'")),
+            (
+                [{"role": "user", "content": "hi"}, {"role": "assistant", "tool_calls": [
+                    {"id": "secret-call", "name": "t", "arguments": "{}"}
+                ]}],
+                ("messages[1]", "incomplete turn"),
+            ),
+            (
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [
+                        {"id": "secret-call-1", "name": "t", "arguments": "{}"}
+                    ]},
+                    {"role": "tool", "tool_call_id": "secret-call-2", "content": "secret-res"},
+                    {"role": "assistant", "content": "done"},
+                ],
+                ("messages[2]", "tool_call_id"),
+            ),
+        )
+        for bad_messages, needles in cases:
+            with self.subTest(messages=bad_messages):
+                with self.assertRaises(ValueError) as caught:
+                    await runtime.run("next", messages=bad_messages)
+                self.assertNotIsInstance(caught.exception, ModelError)
+                text = str(caught.exception)
+                for needle in needles:
+                    self.assertIn(needle, text)
+                self.assertNotIn("secret-", text)
+                self.assertNotIn("narrator", text)
+
+                with self.assertRaises(ValueError) as stream_caught:
+                    async for _ in runtime.stream("next", messages=bad_messages):
+                        pass
+                self.assertNotIsInstance(stream_caught.exception, ModelError)
+                self.assertEqual(str(stream_caught.exception), text)

@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from r_runtime import ModelEvent, PythonTool, Runtime
+from r_runtime import BudgetExceededError, ModelEvent, PythonTool, Runtime
 
 
 class ResumeAdapter:
@@ -36,8 +36,10 @@ class SandboxResumeAdapter:
 class ResumeTests(unittest.IsolatedAsyncioTestCase):
     async def test_turn_limit_checkpoint_resumes_to_completion(self):
         adapter = ResumeAdapter()
-        with self.assertRaises(RuntimeError) as caught:
+        with self.assertRaises(BudgetExceededError) as caught:
             await Runtime(model=adapter, max_turns=1).run("hello")
+        self.assertIsInstance(caught.exception, RuntimeError)
+        self.assertEqual(caught.exception.code, "turn_limit")
         checkpoint = getattr(caught.exception, "checkpoint", None)
         self.assertIsInstance(checkpoint, str)
         parsed = json.loads(checkpoint)
@@ -51,6 +53,14 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         result = await Runtime(model=adapter, max_turns=2).resume(checkpoint)
         self.assertEqual((result.text, result.turns, result.tool_calls), ("done", 2, 1))
         self.assertEqual(adapter.calls, 2)
+
+    async def test_stream_reports_run_failed_code(self):
+        events = [
+            event async for event in Runtime(model=ResumeAdapter(), max_turns=1).stream("hello")
+        ]
+        self.assertEqual(events[-1].type, "run_failed")
+        self.assertEqual(events[-1].data["code"], "turn_limit")
+        self.assertIn("maximum model turns", events[-1].data["message"])
 
     async def test_sandbox_tool_result_survives_checkpoint_and_resume(self):
         with tempfile.TemporaryDirectory() as directory:

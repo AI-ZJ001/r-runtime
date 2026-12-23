@@ -42,8 +42,9 @@ same keywords. Use `result.messages` or `event.data["messages"]` from
 any assistant tool batches with matching tool results, and a final assistant
 answer. A plain history can start with
 `[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]`.
-For tool history keep the framework's message format unchanged. Incomplete
-turns are rejected. To finish a stopped run use `resume` with a trusted checkpoint.
+For tool history keep the framework's message format unchanged. Malformed
+or incomplete histories raise `ValueError`. To finish a stopped run use
+`resume` with a trusted checkpoint.
 
 The optional first system message is replaced by this call's `system_prompt`.
 Omitting it or passing `None` selects the runtime default. With no default,
@@ -63,7 +64,11 @@ reads the tool message's JSON content. End each turn with
 `@tool` replaces a function with a `PythonTool`. To keep the function
 callable, use `spec = tool(fn)` or `PythonTool.from_function(fn)`.
 Inference reads the first docstring line and keyword-callable parameters
-annotated with `str`, `int`, `float`, `bool`, `list[T]` or `dict[str, T]`.
+annotated with `str`, `int`, `float`, `bool`, `list[T]`, `dict[str, T]`,
+`Literal[...]`, `Enum`, `dataclass`, or optional Pydantic v2 `BaseModel`
+(detected without requiring Pydantic as a dependency). Incoming JSON
+arguments are coerced back into matching `Enum`, `dataclass`, and Pydantic
+instances inside the sandbox worker and `HostTool`.
 Defaults and nullable types make keys optional. Use a Python default
 such as `limit: int | None = None` to handle omitted nullable arguments.
 The default import root is the function's module directory. For a package
@@ -104,7 +109,7 @@ Check file paths inside the tool if users may only access a subset.
 | Registration | Execution boundary | Typical use |
 | --- | --- | --- |
 | `@tool`, `PythonTool` | Fresh Linux sandbox per call, import by module path | Isolated file or computation tools |
-| `builtin_tools` | Sandboxed Bash and file operations, host Rust searches | Bash, files and search |
+| `builtin_tools` | Sandboxed Bash and file operations, host or sandbox searches | Bash, files and search |
 | `McpServer` | Trusted unsandboxed stdio child or remote HTTP server | Discovery and invocation of existing server tools |
 | `HostTool(fn, trusted=True)` | Explicitly trusted unsandboxed callback in the host Python process | Closures, bound methods or existing async services |
 
@@ -182,14 +187,23 @@ A one-shot `bash` call runs `/bin/bash -c`. A nonzero exit is a normal result.
   unless `replace_all` is true. Writes use a temporary file and rename.
 - `apply_patch` accepts a `changes` list. Each entry needs an absolute
   `path` and one of `content`, `old_string` with `new_string`, or
-  `delete: true`. Edit matches are computed before applying changes.
-  Operations run in input order. Use distinct paths. A later failure can
-  leave earlier changes in place.
-- `grep` and `glob` run in the host Rust process. Specify `path` to choose
-  a root when several are granted. Both respect ignore rules and return
+  `delete: true`. It validates every change and stages all replacement
+  files before touching targets, then applies operations in input order.
+  Edit matches are computed from the original files. Use distinct paths.
+  A failure during the final rename/unlink sequence can leave earlier
+  changes in place.
+- `Runtime(builtin_search_mode="host")` runs `grep` and `glob` in the host
+  Rust process by default. Set `builtin_search_mode="sandbox"` to run both
+  in the Linux sandbox with `builtin_sandbox` limits and mounts. Other values
+  raise `ValueError` during construction. The model cannot change the mode.
+  Specify `path` to choose a root when several are granted. Both searches
+  respect ignore rules visible to the process, skip symlinks and return
   at most 1,000 matches. `grep` skips files larger than 8 MiB, files with
   NUL bytes and invalid UTF-8. It returns up to 500 characters per matching
   line. `glob` matches file paths without reading file contents.
+  In either mode a missing path, a symlink in the requested path, an
+  out-of-grant path or a malformed regex or glob yields an `invalid argument`
+  tool error. The model can retry with a valid path or pattern.
 
 #### Worker lifetime and logging
 
@@ -203,10 +217,14 @@ lookup or until the runtime is released.
 `bash_sessions=("work",)` permits `bash` calls with `session="work"` to
 share one shell across runs of the same runtime. Calls in that session
 serialize. The directory, variables and environment persist. Use
-`await runtime.close_bash_session("work")` to discard it. The default
+`await runtime.close_bash_session("work")` to discard one session. The default
 `bash_session_idle_ms` is 300,000. On command timeout the worker attempts
 to stop the shell's descendants. If the shell responds, the result has
 exit code 124 and `truncated=True`. A failed session can lose its state.
+
+Call `await runtime.aclose()` or use `async with Runtime(...) as runtime:`
+to explicitly close and reap warm pool workers, persistent bash sessions
+and MCP stdio/HTTP connections. `aclose()` is idempotent.
 
 `cgroup_v2=True` requires a delegated cgroup. Each sandbox uses
 `memory_limit_bytes` for `memory.max` and 256 for `pids.max`.
@@ -216,6 +234,22 @@ See [sandbox limits](security.md#limits-and-failure-behavior).
 streams the log records events as the caller consumes them. Text, error
 messages and retry reasons become character counts. History, tool arguments
 and output are omitted. Live events still contain sensitive data.
+
+For local debugging, capture full events separately in a private directory.
+This leaves `event_log` redaction intact. Use nonsensitive inputs, keep the
+capture out of source control and delete it after debugging.
+
+```python
+import json
+import os
+
+async def capture(runtime, prompt, path):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        async for event in runtime.stream(prompt):
+            record = {"type": event.type, **event.data}
+            print(json.dumps(record, ensure_ascii=False), file=output, flush=True)
+```
 
 ### Host callbacks
 
@@ -274,14 +308,23 @@ character and overlong names are rejected. Combined names must fit 128
 bytes. Duplicate names, including conflicts with Python tools, fail
 discovery before sending a request to the model.
 
-MCP calls run serially. `timeout_ms` applies to each call, with overrides
-by original tool name in `tool_timeouts_ms`. `discovery_timeout_ms` covers
-connection, initialization and all pages per server. Both default to 30000 ms
-and accept 1–600000 ms. Discovery errors fail the run. Successful tool
-results include MCP `content` and optional `structuredContent` and `isError`.
-Protocol, transport and server-reported call errors become `tool_error`.
-Timeouts become `tool_timeout`. Interrupted sessions reconnect at the next
-discovery. The runtime never replays a failed call. See [security](security.md#mcp-servers)
+MCP calls are serialized by the scheduler unless the server's
+`parallel_safe_tools` lists the original tool name. Those opt-in calls may
+overlap with adjacent parallel-safe calls, and the client multiplexes
+multiple in-flight requests per server by JSON-RPC request ID. Keep the
+default for servers or tools with shared side effects. `timeout_ms` applies
+to each call, with overrides by original tool name in `tool_timeouts_ms`.
+Names in `allow_tools`, `deny_tools`, `parallel_safe_tools`,
+`tool_timeouts_ms` keys, `allow_mcp_servers` and `deny_mcp_servers` must be
+nonblank strings without NUL. Command `args` may include empty strings.
+`discovery_timeout_ms` covers connection, initialization and all pages per
+server. Both default to 30000 ms and accept 1–600000 ms. Discovery errors
+fail the run. Successful tool results include MCP `content` and optional
+`structuredContent` and `isError`. Protocol, transport and server-reported
+call errors become `tool_error`. Timeouts become `tool_timeout`. A timeout,
+cancellation or protocol/transport failure discards that session; other
+in-flight calls may still finish, and the next discovery reconnects. The
+runtime never replays a failed call. See [security](security.md#mcp-servers)
 before enabling either transport.
 
 ## Context window
@@ -308,7 +351,14 @@ streamed text using the character estimate and waits up to 30 seconds.
 The request bypasses turn retries and cannot trigger another summary.
 
 Rust accepts only a JSON object with four nonempty strings named `goal`,
-`tool_results`, `decisions` and `pending`. It saves the summary in one
+`tool_results`, `decisions` and `pending` by default. You can customize
+compaction on `Runtime` with `compaction_instructions` (up to 4,096 chars),
+`compaction_format="json" | "text"`, and an async `compaction_hook(request)`
+returning a summary string or `None` to fall back to truncation. Hook and
+custom summaries remain wrapped as untrusted data and emit `context_compacted`
+events with `method` (`"summary"`, `"hook"`, or `"truncate"`) and
+`fallback_reason` (`"summary_skipped"`, `"summary_failed"`, `"summary_oversized"`,
+`"hook_skipped"`, `"hook_failed"`, or `"hook_oversized"`). It saves the summary in one
 assistant message after the original user prompt, including in checkpoints.
 Summary text never enters the returned answer, turn count or tool count.
 The turn duration includes summarization. The `model_finished` usage covers
@@ -316,6 +366,22 @@ the main request. The run total also includes reported summary usage.
 If the summary request cannot fit, fails, times out or
 produces invalid or oversized output, the original sliding window drops
 the oldest complete exchanges until the estimate fits.
+
+Each compaction emits `context_compacted` with `turn`, `method` (`summary`
+or `truncate`), `before_tokens`, `after_tokens` and an optional
+`fallback_reason`. Successful summaries have no fallback reason. Truncation
+reports one of three strings.
+
+- `summary_skipped` means no summary request was sent. The window already
+  held a single summary or there was no room for the request and its output.
+- `summary_failed` means a request failed, timed out or returned an invalid
+  response, including a tool call or a truncated completion.
+- `summary_oversized` means the output exceeded the summary limit or the
+  retained history plus the summary exceeded the token or byte budget.
+
+The following `model_started` event reports `estimated_input_tokens` for the
+request, including tool definitions. These numbers use the estimate above
+and never include message text.
 
 If the provider reports a context limit before its first event, the loop
 retries once with only those retained prompts and the newest exchange.
@@ -329,16 +395,23 @@ error reaches the caller.
 `run_id`, accumulated `text`, `turns`, `tool_calls`, `messages` and `usage`.
 The `run_completed` event includes the same text, retained messages and usage.
 Usage sums reported `prompt_tokens`, `completion_tokens` and `total_tokens`
-and is `None` if no counts were reported. A failed native run
-raises Python's built-in `RuntimeError`. A tool failure may still yield a
-successful run if the model recovers.
+and is `None` if no counts were reported. A failed native run raises a typed
+`RRuntimeError` that also subclasses Python's built-in `RuntimeError`:
+`BudgetExceededError` for turn and tool-call limits, `RunCancelledError` for
+cancellation, `ModelError` for provider failures and `ToolError` for scheduler
+or tool-source failures. Every raised error carries `.code`. Budget and
+cancellation errors carry `.checkpoint`, and `ModelError` exposes
+`.status_code` for HTTP failures (`None` otherwise). A tool failure may still
+yield a successful run if the model recovers.
 
 `async for event in runtime.stream(prompt)` consumes a bounded 32-event
 channel. Check `event.type` and `event.data`. The sequence begins with
-`run_started`, followed by `model_started`, `text_delta`, `tool_started` and
-`tool_finished` as applicable. Check for `run_completed` or `run_failed`.
-A stalled consumer can delay the run. Dropping the native iterator signals
-cancellation. Applications should handle errors explicitly before releasing it.
+`run_started`, followed by `context_compacted` when history was compacted,
+then `model_started`, `text_delta`, `tool_started` and `tool_finished` as
+applicable. Check for `run_completed` or `run_failed`; `run_failed` carries
+the same `code` string as the typed exception. A stalled consumer can delay
+the run. Dropping the native iterator signals cancellation. Applications
+should handle errors explicitly before releasing it.
 
 `model_finished` carries the turn number, end-to-end `duration_ms`, and
 `usage` when the provider reports token counts. `tool_started` includes
@@ -416,13 +489,29 @@ and a redacted reason.
 Tool timeouts are never retried automatically. They are returned to the model
 as a tool_timeout error result so it can adjust or choose another tool.
 
+## Native provider settings
+
+`Runtime` resolves `base_url` and `api_key` independently at construction.
+Omitted or `None` options use `DEEPSEEK_BASE_URL` and `DEEPSEEK_API_KEY`,
+or `OPENAI_BASE_URL` and `OPENAI_API_KEY`. An explicit model takes precedence
+over `DEEPSEEK_MODEL`. Overrides leave the environment unchanged. Python
+adapters manage their own connections and reject either override.
+
+Pass an HTTP(S) base URL without credentials, query or fragment. The client
+appends `/chat/completions`. Missing required credentials and invalid URLs
+raise `ModelError` with `.code == "model_configuration"` and
+`.status_code is None` before a run starts. The key stays in the host
+process for authentication, outside serialized runtime settings and
+`event_log`. Keep secrets out of source, prompts and debug captures.
+
 ## Local OpenAI-compatible servers
 
 Set `OPENAI_BASE_URL=http://127.0.0.1:18080/v1` and use
 `Runtime(provider="openai", model="your-model", include_usage=True)`.
 For `localhost`, `127.0.0.1` and `[::1]`, the client bypasses proxies and
 disables redirects. Unset or empty `OPENAI_API_KEY` omits authorization
-on these endpoints. Other OpenAI hosts require a key.
+on these endpoints. Passing `api_key=""` overrides even a nonempty
+environment key. Other OpenAI hosts require a key.
 
 `include_usage` defaults to false. Enabling it adds
 `stream_options.include_usage` to native requests. Received SSE
@@ -434,8 +523,9 @@ its existing disabled thinking mode.
 ## Ordered provider fallback
 
 Pass a nonempty list of native `(provider, model)` pairs in priority order.
-Set each required API key in the environment and omit the separate `model`
-argument. A single provider string and Python adapters still work as before.
+Omit the separate `model` argument. Each `base_url` or `api_key` override
+applies to every entry. Use provider-specific environment variables for
+settings that differ across providers.
 
 ```python
 runtime = Runtime(provider=[("deepseek", "deepseek-flash"), ("openai", "gpt-4o-mini")])
@@ -457,18 +547,30 @@ The frozen public surface is `r_runtime.__all__`.
 | Area | Exports |
 | --- | --- |
 | Running | `Runtime`, `RunResult`, `RuntimeEvent` |
+| Sessions | `SessionStore`, `StoredSession`, `InMemorySessionStore`, `JsonFileSessionStore`, `SQLiteSessionStore` |
 | Adapters | `ModelAdapter`, `ModelRequest`, `ModelEvent` |
 | Tools | `tool`, `PythonTool`, `SandboxPolicy`, `McpServer`, `HostTool` |
-| Errors | `RRuntimeError`, `ModelError`, `SandboxError`, `ToolError`, `ToolRegistrationError` |
+| Errors | `RRuntimeError`, `ModelError`, `SandboxError`, `ToolError`, `ToolRegistrationError`, `BudgetExceededError`, `RunCancelledError` |
 
-The error classes are exported. Validation and native failures can also raise
-built-in `ValueError` and `RuntimeError`. Modules beginning with an underscore
-and the worker wire format are private.
+The error classes are exported and subclass built-in `RuntimeError`. Native
+run failures raise the matching exported class with a structured `code`
+attribute; model configuration errors during construction raise `ModelError`
+with `code="model_configuration"`. Validation errors still raise built-in
+`ValueError`. Modules beginning with an underscore and the worker wire format
+are private.
 
 Any addition, rename or removal requires a compatibility review covering
 existing imports, constructor calls, event and exception handling, versioning,
 and migration or deprecation guidance. Record the decision in the change and
 update the export test and this table together.
+
+`builtin_search_mode` is an optional keyword on `Runtime`. Existing imports,
+constructor calls, result shapes and events stay compatible. Host searches
+remain the default. No migration or new export is required.
+
+`Runtime.aclose()` and async context manager support (`__aenter__`/`__aexit__`)
+are additive methods on `Runtime`. Existing imports, constructor calls and
+`r_runtime.__all__` remain unchanged.
 
 Conversation history, usage and hooks keep the existing imports and
 four-argument `RunResult` construction. New options are keyword-only.
@@ -493,6 +595,11 @@ python -m unittest discover -s tests/python -v
 python -m unittest discover -s tests/integration -v
 maturin build --locked --release -i python3.11 --out dist
 ```
+
+On Linux, the sandbox build script uses Cargo to build a stripped search
+worker from `crates/search` with the workspace lockfile in a separate target
+directory. The extension embeds it alongside the smaller Bash and file
+worker. Installed wheels need no companion executable.
 
 The [Linux workflow](../.github/workflows/linux.yml) targets one
 `cp311-abi3` manylinux_2_28 x86_64 wheel using CPython 3.11. Hosted jobs

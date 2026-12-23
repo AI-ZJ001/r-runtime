@@ -14,7 +14,7 @@ can persist in checkpoints.
 | Registration | Trust and isolation | Use for |
 | --- | --- | --- |
 | `@tool`, `PythonTool` | Each invocation runs in a fresh Linux sandbox. Imports and annotation inference performed by your app run on the host. | Importable tools that need restricted file or network access |
-| `builtin_tools` | Sandboxed Bash and file operations, host Rust searches | Explicitly enabled Bash, files and search |
+| `builtin_tools` | Sandboxed Bash and file operations, host or sandbox searches | Explicitly enabled Bash, files and search |
 | `McpServer` | Trusted server outside the sandbox with local account or remote service permissions | Existing services you have reviewed and filtered |
 | `HostTool(fn, trusted=True)` | Explicitly trusted, unsandboxed code in the host Python process | Closures and existing framework callbacks that need host state |
 
@@ -26,9 +26,10 @@ the additional access it receives.
 
 ## Built-in tools
 
-Only names in `builtin_tools` are registered. Bash and file calls use the Python
-worker's bubblewrap launcher, namespace and seccomp policies, resource
-limits and private scratch space. These calls require bubblewrap with
+Only names in `builtin_tools` are registered. Bash, file operations and
+sandboxed searches use the Python worker's bubblewrap launcher, namespace
+and seccomp policies, resource limits and private scratch space.
+These calls require bubblewrap with
 `--perms` and `--ro-bind-data` to mount the embedded Rust worker.
 They omit Python prefixes, package and import mounts. They see system
 library directories and Bash also sees `/bin` and `/usr/bin`. System
@@ -53,9 +54,11 @@ One-shot calls use a private PID namespace. On cancellation or timeout
 the launcher signals bubblewrap through a pidfd when available, falling
 back to a process group signal. Cleanup can outlast the call.
 
-`apply_patch` checks grants, edit matches and delete targets before applying
-the operations in order. Each file replacement uses an atomic rename.
-Earlier changes can remain if a later operation fails.
+`apply_patch` checks grants, edit matches and delete targets and creates all
+replacement temp files before changing any target. It then applies operations
+in order. Each file replacement uses an atomic rename. A failure during that
+final rename/unlink sequence can leave earlier changes in place; rollback is
+not automatic.
 
 Prewarmed workers each serve one request. Shared writable mounts still
 persist. Named Bash sessions have a longer lifetime. A host-approved name
@@ -64,10 +67,19 @@ can reuse shell state and private scratch files across runs on the same
 processes from earlier calls. A timeout can end the session. Keep separate
 runtimes for separate users and trust domains.
 
-`grep` and `glob` run in the host process. They check the resolved search
-root against grants and walk with symlink following disabled. Use trusted,
-stable roots. Both can return file names, including names of sensitive
-files. Only `grep` reads and filters file contents. Neither runs shell code.
+`grep` and `glob` default to `builtin_search_mode="host"`. This runs the
+search in the host process without sandbox isolation or worker resource
+limits. Use trusted, stable roots. With `builtin_search_mode="sandbox"`,
+an embedded Rust worker searches inside bubblewrap with the same mounts
+and limits as file tools. Missing bubblewrap, denied namespaces and worker
+failures return errors. There is no fallback to host search.
+
+Both modes check the requested path against grants, reject symlinks in
+the search path and disable symlink following during traversal. The same
+search code reads ignore rules in each environment. Host ignore files
+outside the mounts can affect only host searches. Both tools can return
+sensitive file names. Only `grep` searches file contents. Neither runs
+shell code.
 
 The opt-in `event_log` omits conversation history, tool arguments and output,
 and replaces answer text, reasoning, error messages and retry reasons with
@@ -78,8 +90,8 @@ lengths. It retains tool names and call IDs.
 Live events expose full tool arguments and output. Returned history can
 include system prompts and sensitive results. Limit access to these values
 and avoid sending them to logs. Native OpenAI requests send a configured
-nonempty key even to local servers. Clear `OPENAI_API_KEY` before connecting
-to a keyless loopback service.
+nonempty key even to local servers. Pass `api_key=""` or clear
+`OPENAI_API_KEY` when connecting to a keyless loopback service.
 
 Approval and completion callbacks run in the trusted host process. Validate
 the actual arguments and review the permissions of each registered source.
@@ -133,20 +145,31 @@ local testing. Redirects are disabled.
 Server filters prevent excluded servers from starting. Tool filters restrict
 which names can be discovered and called, but a mounted server can perform
 arbitrary work when started. Its state can persist across turns and runs
-on the same runtime. Use a separate runtime per trust domain. A timeout or
-cancellation stops local waiting and terminates the direct stdio child. HTTP
-cancellation is best effort. Descendants and remote work can continue and
-side effects may already have occurred.
+on the same runtime. Use a separate runtime per trust domain.
+`parallel_safe_tools` only changes scheduler concurrency; it grants no extra
+permissions. It lets the client keep multiple requests in flight on one
+server, so opt in only when concurrent calls are safe for that server's state.
+A timeout or cancellation discards the shared session and terminates the
+direct stdio child once other in-flight calls release it; HTTP cancellation
+is best effort. Descendants and remote work can continue and side effects
+may already have occurred.
 
 ## What the worker can access
 
-The following mounts describe sandboxed Python calls. Bash and file tools
+The following mounts describe sandboxed Python calls. Sandboxed built-ins
 use the smaller set of mounts described under [built-in tools](#built-in-tools).
 
-Supply provider credentials such as `DEEPSEEK_API_KEY` and `OPENAI_API_KEY`
-through the host environment. The native model client reads them there.
-They are excluded from runtime configuration and the sandbox worker's
-environment. This does not hide keys written to files in readable mounts,
+Supply `DEEPSEEK_API_KEY` or `OPENAI_API_KEY` through the host environment
+or pass a secret manager's value to `Runtime(api_key=...)`. The native client
+keeps the key in process and sends it to the provider for authentication.
+It excludes the key from serialized configuration, `event_log` and the
+sandbox worker's environment. Keep keys out of source and diagnostic logs.
+Setting `base_url` overrides `DEEPSEEK_BASE_URL` or `OPENAI_BASE_URL`
+without clearing the corresponding key. Both overrides apply to every
+fallback entry. Verify all destinations before sharing credentials and
+use HTTPS outside local testing.
+
+These protections do not hide keys written to files in readable mounts,
 passed as arguments or included in tool results. Keep secrets out of the
 tool directory even when following the [quickstart](../examples/).
 
@@ -201,7 +224,7 @@ before importing the tool. Resource limits are per process or file. They do
 not provide aggregate quotas by default. Optional `cgroup_v2=True` requires
 delegated memory and PID controllers. The launcher configures `memory.max`
 and `pids.max` per sandbox and fails if setup fails. These limits do not
-apply to host callbacks, native searches or MCP servers. See
+apply to host callbacks, host searches or MCP servers. See
 [latency measurements](performance.md).
 
 For Python tools, the encoded request is capped at 1 MiB. The response is capped at 4 MiB or

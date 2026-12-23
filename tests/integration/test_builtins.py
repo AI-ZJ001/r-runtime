@@ -255,6 +255,41 @@ class AdvancedBuiltinTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await runtime.close_bash_session("s"))
             self.assertFalse(await runtime.close_bash_session("s"))
 
+    async def test_aclose_and_context_manager_release_sessions_and_warm_pool(self):
+        class SessionRuns:
+            def __init__(self):
+                self.round = 0
+                self.results = []
+
+            async def stream(self, request):
+                if request.messages[-1]["role"] == "user":
+                    self.round += 1
+                    command = "X=99; echo -n $X" if self.round == 1 else "echo -n $X"
+                    yield ModelEvent.tool_call(
+                        "0", "bash", json.dumps({"session": "s", "command": command})
+                    )
+                else:
+                    self.results.append(json.loads(request.messages[-1]["content"]))
+                yield ModelEvent.completed()
+
+        with tempfile.TemporaryDirectory() as root:
+            model = SessionRuns()
+            async with Runtime(
+                model=model,
+                builtin_tools=("bash",),
+                builtin_sandbox=SandboxPolicy(write_roots=(root,)),
+                bash_sessions=("s",),
+                warm_pool=1,
+            ) as runtime:
+                await runtime.run("one")
+                self.assertEqual(model.results[-1]["stdout"], "99")
+            # Exiting async with closed the persistent bash session and warm pool.
+            self.assertFalse(await runtime.close_bash_session("s"))
+            await runtime.aclose()
+            await runtime.run("two")
+            self.assertEqual(model.results[-1]["stdout"], "")
+            await runtime.aclose()
+
     async def test_grep_and_glob_builtins(self):
         with tempfile.TemporaryDirectory() as root:
             Path(root, "code.rs").write_text("fn hello() {}\n")
@@ -273,6 +308,65 @@ class AdvancedBuiltinTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(matches[0]["path"].endswith("code.rs"))
             self.assertEqual(matches[0]["line"], 1)
             self.assertEqual(len(model.results[1]["paths"]), 1)
+
+    async def test_sandbox_search_sees_only_mounted_ignore_rules(self):
+        with tempfile.TemporaryDirectory() as parent:
+            # An unmounted parent rule would hide the match on the host.
+            Path(parent, ".ignore").write_text("visible.rs\n")
+            root = Path(parent, "granted")
+            root.mkdir()
+            Path(root, ".gitignore").write_text("ignored.rs\n")
+            Path(root, "ignored.rs").write_text("hello")
+            path = root / "visible.rs"
+            path.write_text("Hello\n")
+            (root / "link.rs").symlink_to(path)
+            (root / "outside").symlink_to(parent)
+            model = Script(
+                ("grep", {"pattern": "hello", "glob": "*.rs", "case_insensitive": True}),
+                ("glob", {"pattern": "**/*.rs"}),
+                ("grep", {"pattern": "hello", "path": str(root / "outside")}),
+                ("glob", {"pattern": "*", "path": parent}),
+            )
+            await Runtime(
+                model=model, builtin_tools=("grep", "glob"), builtin_search_mode="sandbox",
+                builtin_sandbox=SandboxPolicy(read_roots=(str(root),)),
+            ).run("test")
+            self.assertEqual(model.results[0], {
+                "matches": [{"path": str(path), "line": 1, "text": "Hello"}], "truncated": False,
+            })
+            self.assertEqual(model.results[1], {"paths": [str(path)], "truncated": False})
+            for result in model.results[2:]:
+                self.assertEqual(result["error"]["code"], "tool_error")
+
+    async def test_search_limits_and_text_filtering_in_both_modes(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "text")
+            path.write_text("é" * 501 + "\n" + "hit\n" * 1000)
+            Path(root, "nul").write_bytes(b"skip\x00")
+            Path(root, "invalid").write_bytes(b"skip\xff")
+            with Path(root, "large").open("wb") as file:
+                file.write(b"skip\n")
+                file.write(b"x" * (8 * 1024 * 1024))
+            for mode in ("host", "sandbox"):
+                model = Script(("grep", {"pattern": "hit|é"}), ("grep", {"pattern": "skip"}))
+                await Runtime(
+                    model=model, builtin_tools=("grep",), builtin_search_mode=mode,
+                    builtin_sandbox=SandboxPolicy(write_roots=(root,)),
+                ).run("test")
+                result = model.results[0]
+                self.assertTrue(result["truncated"])
+                self.assertEqual(len(result["matches"]), 1000)
+                self.assertEqual(result["matches"][0]["text"], "é" * 500)
+                self.assertEqual(model.results[1], {"matches": [], "truncated": False})
+
+                model = Script(("grep", {"pattern": "hit"}), ("glob", {"pattern": "*"}))
+                await Runtime(
+                    model=model, builtin_tools=("grep", "glob"), builtin_search_mode=mode,
+                    builtin_sandbox=SandboxPolicy(read_roots=(root,), output_limit_bytes=1),
+                ).run("test")
+                self.assertEqual(model.results, [
+                    {"matches": [], "truncated": True}, {"paths": [], "truncated": True},
+                ])
 
     async def test_bash_session_name_must_be_host_approved(self):
         with tempfile.TemporaryDirectory() as root:

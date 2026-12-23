@@ -92,6 +92,8 @@ def handle(frame):
                      "error": {"code": -32602, "message": "private-canary"}}]
         if action == "badresult":
             result = {"content": "not-an-array"}
+        elif action == "pid":
+            result = {"content": [{"type": "text", "text": str(os.getpid())}]}
         elif action == "envcheck":
             result = {
                 "content": [{"type": "text", "text": json.dumps({

@@ -6,9 +6,10 @@ use reqwest::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -16,19 +17,21 @@ use std::{
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
-    sync::{Mutex, mpsc},
+    sync::{Mutex, oneshot},
     task::JoinHandle,
 };
 use tokio_util::io::StreamReader;
 
 type Dirty = Arc<AtomicBool>;
 type Writer = Arc<Mutex<ChildStdin>>;
+type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Rpc<Value>>>>>;
 
 pub(super) enum Transport {
     Pipe {
         _child: ChildGuard,
         input: Writer,
-        responses: mpsc::Receiver<Value>,
+        pending: Pending,
+        alive: Arc<AtomicBool>,
         _reader: Background,
     },
     Http {
@@ -41,6 +44,14 @@ pub(super) enum Transport {
 // PyO3 may release the runtime on a thread outside Tokio. Always reap
 // explicitly when possible, with kill_on_drop as a shutdown fallback.
 pub(super) struct ChildGuard(Option<Child>, tokio::runtime::Handle);
+impl ChildGuard {
+    async fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+}
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
@@ -76,7 +87,10 @@ impl Transport {
             let input = Arc::new(Mutex::new(child.stdin.take().ok_or(Failure::Transport)?));
             let writer = input.clone();
             let mut output = BufReader::new(child.stdout.take().ok_or(Failure::Transport)?);
-            let (tx, responses) = mpsc::channel(1);
+            let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
+            let reader_pending = pending.clone();
+            let alive = Arc::new(AtomicBool::new(true));
+            let reader_alive = alive.clone();
             let reader = tokio::spawn(async move {
                 // Read even while idle so list_changed invalidates the next snapshot.
                 while let Ok(bytes) = line(&mut output, LIMIT).await {
@@ -91,18 +105,32 @@ impl Transport {
                             }
                         }
                         Ok(Incoming::Response) => {
-                            if tx.send(frame).await.is_err() {
+                            let routed = frame.get("id").and_then(Value::as_u64).and_then(|id| {
+                                reader_pending.lock().unwrap().remove(&id).map(|sender| {
+                                    let _ = sender.send(Ok(frame.clone()));
+                                })
+                            });
+                            if routed.is_none() {
+                                // An unmatched or malformed response invalidates the session.
+                                for (_, sender) in reader_pending.lock().unwrap().drain() {
+                                    let _ = sender.send(Err(Failure::Protocol));
+                                }
                                 break;
                             }
                         }
                         Err(_) => break,
                     }
                 }
+                reader_alive.store(false, Ordering::Release);
+                for (_, sender) in reader_pending.lock().unwrap().drain() {
+                    let _ = sender.send(Err(Failure::Transport));
+                }
             });
             Ok(Self::Pipe {
                 _child: ChildGuard(Some(child), tokio::runtime::Handle::current()),
                 input,
-                responses,
+                pending,
+                alive,
                 _reader: Background(reader),
             })
         } else {
@@ -112,8 +140,8 @@ impl Transport {
                     .build()
                     .map_err(|_| Failure::Transport)?,
                 url: config.url.clone().ok_or(Failure::Protocol)?,
-                session: None,
-                version: None,
+                session: Arc::new(StdMutex::new(None)),
+                version: Arc::new(StdMutex::new(None)),
             };
             Ok(Self::Http {
                 endpoint,
@@ -125,8 +153,33 @@ impl Transport {
 
     pub fn live(&self) -> bool {
         match self {
-            Self::Pipe { responses, .. } => !responses.is_closed(),
+            Self::Pipe { alive, .. } => alive.load(Ordering::Acquire),
             Self::Http { .. } => true,
+        }
+    }
+
+    pub async fn close(&mut self) {
+        match self {
+            Self::Pipe {
+                _child,
+                pending,
+                alive,
+                _reader,
+                ..
+            } => {
+                alive.store(false, Ordering::Release);
+                _reader.0.abort();
+                for (_, sender) in pending.lock().unwrap().drain() {
+                    let _ = sender.send(Err(Failure::Transport));
+                }
+                _child.kill_and_wait().await;
+            }
+            Self::Http { listener, .. } => {
+                if let Some(mut background) = listener.take() {
+                    background.0.abort();
+                    let _ = (&mut background.0).await;
+                }
+            }
         }
     }
 
@@ -139,7 +192,7 @@ impl Transport {
                 dirty,
                 listener,
             } => {
-                endpoint.version = Some(version.to_string());
+                *endpoint.version.lock().unwrap() = Some(version.to_string());
                 endpoint.post(&frame).await?;
                 if changed {
                     let ep = endpoint.clone();
@@ -177,25 +230,48 @@ impl Transport {
         }
     }
 
-    pub async fn exchange(&mut self, frame: Value) -> Rpc<Value> {
+    pub async fn exchange(&self, frame: Value) -> Rpc<Value> {
         match self {
-            Self::Pipe {
-                input, responses, ..
-            } => {
-                write(input, &frame).await?;
-                responses.recv().await.ok_or(Failure::Transport)
+            Self::Pipe { input, pending, .. } => {
+                let id = frame
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or(Failure::Protocol)?;
+                let (sender, receiver) = oneshot::channel();
+                pending.lock().unwrap().insert(id, sender);
+                let guard = PendingGuard {
+                    pending: pending.clone(),
+                    id,
+                };
+                let result = async {
+                    write(input, &frame).await?;
+                    receiver.await.map_err(|_| Failure::Transport)?
+                }
+                .await;
+                drop(guard);
+                result
             }
             Self::Http {
                 endpoint, dirty, ..
             } => {
-                let mut cancel = CancelHttp(
-                    (endpoint.version.is_some()).then(|| (endpoint.clone(), frame["id"].clone())),
-                );
+                let initialized = endpoint.version.lock().unwrap().is_some();
+                let mut cancel =
+                    CancelHttp(initialized.then(|| (endpoint.clone(), frame["id"].clone())));
                 let result = endpoint.request(&frame, dirty).await;
                 cancel.0 = None;
                 result
             }
         }
+    }
+}
+
+struct PendingGuard {
+    pending: Pending,
+    id: u64,
+}
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -268,15 +344,15 @@ fn incoming(frame: &Value, dirty: &Dirty) -> Rpc<Incoming> {
 pub(super) struct Endpoint {
     client: Client,
     url: String,
-    version: Option<String>,
-    session: Option<HeaderValue>,
+    version: Arc<StdMutex<Option<String>>>,
+    session: Arc<StdMutex<Option<HeaderValue>>>,
 }
 impl Endpoint {
     fn headers(&self, mut request: RequestBuilder) -> RequestBuilder {
-        if let Some(version) = &self.version {
+        if let Some(version) = self.version.lock().unwrap().as_deref() {
             request = request.header("MCP-Protocol-Version", version)
         }
-        if let Some(id) = &self.session {
+        if let Some(id) = self.session.lock().unwrap().as_ref() {
             request = request.header("Mcp-Session-Id", id)
         }
         request
@@ -296,19 +372,19 @@ impl Endpoint {
             .map_err(|_| Failure::Transport)?;
         match response.status().as_u16() {
             200..=299 => Ok(response),
-            404 if self.session.is_some() => Err(Failure::Expired),
+            404 if self.session.lock().unwrap().is_some() => Err(Failure::Expired),
             _ => Err(Failure::Transport),
         }
     }
-    async fn request(&mut self, frame: &Value, dirty: &Dirty) -> Rpc<Value> {
+    async fn request(&self, frame: &Value, dirty: &Dirty) -> Rpc<Value> {
         let mut response = self.post(frame).await?;
-        if self.version.is_none()
+        if self.version.lock().unwrap().is_none()
             && let Some(id) = response.headers().get("Mcp-Session-Id")
         {
             if id.is_empty() || !id.as_bytes().iter().all(u8::is_ascii_graphic) {
                 return Err(Failure::Protocol);
             }
-            self.session = Some(id.clone());
+            *self.session.lock().unwrap() = Some(id.clone());
         }
         match media(&response) {
             "text/event-stream" => events(response, self, dirty, true).await,

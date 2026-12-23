@@ -15,6 +15,32 @@ impl PythonModelProvider {
     }
 }
 
+fn safe_exception_name(py: Python<'_>, error: &PyErr) -> Option<String> {
+    let name = error.get_type(py).name().ok()?.to_str().ok()?.to_owned();
+    let first = *name.as_bytes().first()?;
+    if (first.is_ascii_alphabetic() || first == b'_')
+        && name.len() <= 128
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn adapter_error(error: &PyErr) -> ModelError {
+    // Keep exception details private, including credentials in SDK errors.
+    if ModelError::looks_like_context_limit(&error.to_string()) {
+        return ModelError::Protocol("context length exceeded".into());
+    }
+    let name = Python::attach(|py| safe_exception_name(py, error));
+    let detail = match name {
+        Some(name) => format!("Python model adapter raised {name}"),
+        None => "Python model adapter raised an exception".into(),
+    };
+    ModelError::Transport(detail)
+}
+
 #[async_trait::async_trait]
 impl ModelProvider for PythonModelProvider {
     async fn stream(&self, request: ModelRequest) -> ModelResult<ModelStream> {
@@ -26,7 +52,7 @@ impl ModelProvider for PythonModelProvider {
                 .call_method1("stream", (request_json,))
                 .map(Bound::unbind)
         })
-        .map_err(|_| ModelError::Transport("Python model adapter failed".into()))?;
+        .map_err(|error| adapter_error(&error))?;
 
         let events = async_stream::try_stream! {
             loop {
@@ -34,7 +60,7 @@ impl ModelProvider for PythonModelProvider {
                     let awaitable = iterator.bind(py).call_method0("__anext__")?;
                     pyo3_async_runtimes::tokio::into_future(awaitable)
                 })
-                .map_err(|_| ModelError::Transport("Python model adapter failed".into()))?;
+                .map_err(|error| adapter_error(&error))?;
 
                 let event = match next.await {
                     Ok(event) => event,
@@ -45,13 +71,7 @@ impl ModelProvider for PythonModelProvider {
                         if is_stop {
                             break;
                         }
-                        // Keep exception details private, including credentials in SDK errors.
-                        if ModelError::looks_like_context_limit(&error.to_string()) {
-                            Err(ModelError::Protocol("context length exceeded".into()))?
-                        }
-                        Err(ModelError::Transport(
-                            "Python model adapter raised an exception".into(),
-                        ))?
+                        Err(adapter_error(&error))?
                     }
                 };
                 let encoded = Python::attach(|py| event.bind(py).extract::<String>())

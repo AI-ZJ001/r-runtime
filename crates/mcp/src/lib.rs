@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -37,6 +37,8 @@ pub struct McpServer {
     pub discovery_timeout_ms: u64,
     #[serde(default)]
     pub tool_timeouts_ms: HashMap<String, u64>,
+    #[serde(default)]
+    pub parallel_safe_tools: HashSet<String>,
 }
 
 impl McpServer {
@@ -76,7 +78,31 @@ fn namespaced(server: &str, raw: &str) -> Result<String, ToolError> {
 
 pub struct McpClient {
     config: McpServer,
-    session: Mutex<Option<Session>>,
+    /// Shared so multiple in-flight calls can multiplex request IDs. The
+    /// synchronous lock lets a dropped call future invalidate the session.
+    session: StdMutex<Option<Arc<Session>>>,
+    /// Serializes connection and listing without blocking in-flight calls.
+    discovery: Mutex<()>,
+}
+
+struct SessionGuard<'a> {
+    client: &'a McpClient,
+    session: Arc<Session>,
+    armed: bool,
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut slot = self.client.session.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.session))
+            {
+                *slot = None;
+            }
+        }
+    }
 }
 
 impl McpClient {
@@ -114,39 +140,46 @@ impl McpClient {
         }
         Ok(Self {
             config,
-            session: Mutex::new(None),
+            session: StdMutex::new(None),
+            discovery: Mutex::new(()),
         })
     }
 
-    // Taking the session out of the slot ensures cancellation (including a
-    // dropped future) discards partial frames and kills the stdio child.
+    /// Close any open stdio child process or HTTP SSE listener. Idempotent.
+    pub async fn close(&self) {
+        let session = self.session.lock().unwrap().take();
+        if let Some(session) = session
+            && let Ok(mut session) = Arc::try_unwrap(session)
+        {
+            session.transport.close().await;
+        }
+    }
+
+    // Discovery serializes connect and listing. A cancelled or failed listing
+    // drops its temporary session, which kills the stdio child.
     async fn discover(&self) -> Result<Vec<SourceTool>, ToolError> {
-        let mut slot = self.session.lock().await;
-        let mut session = match slot.take() {
+        let _discovery = self.discovery.lock().await;
+        let existing = { self.session.lock().unwrap().clone() };
+        let mut session = match existing {
             Some(session) if session.transport.live() => session,
-            _ => Session::connect(&self.config).await?,
+            _ => Arc::new(Session::connect(&self.config).await?),
         };
         let tools = match session.list(&self.config).await {
             Err(Failure::Expired) => {
-                session = Session::connect(&self.config).await?;
+                session = Arc::new(Session::connect(&self.config).await?);
                 session.list(&self.config).await
             }
             result => result,
         }
         .map_err(|e| e.tool(&self.config.name))?;
-        *slot = Some(session);
+        *self.session.lock().unwrap() = Some(session);
         Ok(tools)
     }
 
-    async fn invoke(&self, raw: &str, arguments: Value) -> Rpc<Value> {
-        let mut slot = self.session.lock().await;
-        let mut session = slot.take().ok_or(Failure::Transport)?;
+    async fn invoke(&self, session: &Session, raw: &str, arguments: Value) -> Rpc<Value> {
         let response = session
             .request("tools/call", json!({"name":raw,"arguments":arguments}))
             .await;
-        if matches!(response, Ok(_) | Err(Failure::Remote)) {
-            *slot = Some(session);
-        }
         let mut value = response?;
         if !value["content"].is_array() || value.get("isError").is_some_and(|v| !v.is_boolean()) {
             return Err(Failure::Protocol);
@@ -190,13 +223,41 @@ impl ToolSource for McpClient {
             .tool_timeouts_ms
             .get(raw)
             .unwrap_or(&self.config.timeout_ms);
-        tokio::select! {
+        let session = self
+            .session
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Failure::Transport.tool(&call.name))?;
+        // Dropping this future (cancellation) or a timeout clears the shared
+        // slot; the last reference then kills a stdio child.
+        let mut guard = SessionGuard {
+            client: self,
+            session: session.clone(),
+            armed: true,
+        };
+        let response = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => Err(ToolError::Cancelled(call.name)),
-            result = timeout(Duration::from_millis(*ms), self.invoke(raw, arguments)) => {
-                result.map_err(|_| ToolError::Timeout(call.name.clone()))?
-                    .map_err(|e| e.tool(&call.name))
+            _ = cancellation.cancelled() => {
+                return Err(ToolError::Cancelled(call.name));
             }
+            result = timeout(Duration::from_millis(*ms), self.invoke(&session, raw, arguments)) => {
+                match result {
+                    Err(_) => return Err(ToolError::Timeout(call.name.clone())),
+                    Ok(response) => response,
+                }
+            }
+        };
+        match response {
+            Ok(value) => {
+                guard.armed = false;
+                Ok(value)
+            }
+            Err(Failure::Remote) => {
+                guard.armed = false;
+                Err(Failure::Remote.tool(&call.name))
+            }
+            Err(error) => Err(error.tool(&call.name)),
         }
     }
 }
@@ -229,9 +290,9 @@ impl Failure {
 
 struct Session {
     transport: Transport,
-    next_id: u64,
+    next_id: AtomicU64,
     dirty: Arc<AtomicBool>,
-    tools: Vec<SourceTool>,
+    tools: StdMutex<Vec<SourceTool>>,
 }
 
 impl Session {
@@ -244,9 +305,9 @@ impl Session {
             })?;
         let mut session = Self {
             transport,
-            next_id: 0,
+            next_id: AtomicU64::new(0),
             dirty,
-            tools: vec![],
+            tools: StdMutex::new(Vec::new()),
         };
         session
             .initialize()
@@ -280,9 +341,8 @@ impl Session {
             .await
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Rpc<Value> {
-        self.next_id += 1;
-        let id = self.next_id;
+    async fn request(&self, method: &str, params: Value) -> Rpc<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let frame = json!({"jsonrpc":"2.0","method":method,"params":params,"id":id});
         let response = self.transport.exchange(frame).await?;
         if response["jsonrpc"] != "2.0" || response["id"] != id || response.get("method").is_some()
@@ -298,9 +358,9 @@ impl Session {
         }
     }
 
-    async fn list(&mut self, config: &McpServer) -> Rpc<Vec<SourceTool>> {
+    async fn list(&self, config: &McpServer) -> Rpc<Vec<SourceTool>> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
-            return Ok(self.tools.clone());
+            return Ok(self.tools.lock().unwrap().clone());
         }
         let mut seen = HashSet::new();
         let mut cursors = HashSet::new();
@@ -336,12 +396,12 @@ impl Session {
                         .tool_timeouts_ms
                         .get(raw)
                         .unwrap_or(&config.timeout_ms),
-                    parallel_safe: false,
+                    parallel_safe: config.parallel_safe_tools.contains(raw),
                 });
             }
             match result.get("nextCursor") {
                 None | Some(Value::Null) => {
-                    self.tools = tools.clone();
+                    *self.tools.lock().unwrap() = tools.clone();
                     return Ok(tools);
                 }
                 Some(Value::String(cursor)) if cursors.insert(cursor.clone()) => {

@@ -192,6 +192,9 @@ impl BuiltinSource {
                 "invalid builtin output limit".into(),
             ));
         }
+        policy
+            .validate_roots()
+            .map_err(|msg| ToolError::InvalidRegistration(msg.to_owned()))?;
         if !(1..=24 * 3_600_000).contains(&session_idle_ms) {
             return Err(ToolError::InvalidRegistration(
                 "invalid bash session idle timeout".into(),
@@ -247,7 +250,37 @@ impl BuiltinSource {
         let Some(sessions) = &self.sessions else {
             return false;
         };
-        sessions.lock().await.remove(name).is_some()
+        let slot = sessions.lock().await.remove(name);
+        #[cfg(target_os = "linux")]
+        if let Some(slot) = slot {
+            if let Ok(mut session) = slot.try_lock() {
+                session._guard.kill_and_wait().await;
+            }
+            return true;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if slot.is_some() {
+            return true;
+        }
+        false
+    }
+
+    pub async fn close(&self) {
+        let Some(sessions) = &self.sessions else {
+            return;
+        };
+        let slots: Vec<SessionSlot> = {
+            let mut map = sessions.lock().await;
+            map.drain().map(|(_, slot)| slot).collect()
+        };
+        #[cfg(target_os = "linux")]
+        for slot in slots {
+            if let Ok(mut session) = slot.try_lock() {
+                session._guard.kill_and_wait().await;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = slots;
     }
 
     fn start_janitor(&self, sessions: &SessionMap) {
@@ -323,7 +356,7 @@ impl BuiltinSource {
             }
             validate_session_name(session)?;
             if !self.session_names.iter().any(|allowed| allowed == session) {
-                return Err(SandboxError::InvalidPolicy(
+                return Err(SandboxError::InvalidArgument(
                     "session name is not allowed".into(),
                 ));
             }
@@ -331,12 +364,14 @@ impl BuiltinSource {
                 .as_str()
                 .ok_or(SandboxError::InvalidResult)?;
             if command.contains('\0') {
-                return Err(SandboxError::InvalidPolicy("invalid NUL in command".into()));
+                return Err(SandboxError::InvalidArgument(
+                    "invalid NUL in command".into(),
+                ));
             }
             let cwd = match args.get("cwd").and_then(Value::as_str) {
                 Some(cwd) => {
                     if cwd.contains('\0') {
-                        return Err(SandboxError::InvalidPolicy("invalid NUL in cwd".into()));
+                        return Err(SandboxError::InvalidArgument("invalid NUL in cwd".into()));
                     }
                     check_path(&paths, cwd, false)?;
                     cwd
@@ -347,29 +382,38 @@ impl BuiltinSource {
                 .execute_bash_session(session, command, cwd, &paths, cancellation)
                 .await;
         }
-        if name == "grep" || name == "glob" {
-            let paths = paths.clone();
-            let args = args.clone();
-            let policy_limit = self.policy.output_limit_bytes.min(MAX_RESULT_BYTES);
-            let task_name = name.to_owned();
-            return tokio::task::spawn_blocking(move || {
-                native_search(&task_name, &args, &paths, &cancellation, policy_limit)
-            })
-            .await
-            .map_err(|_| SandboxError::Worker("search task failed".into()))?;
-        }
         let mut bytes_written = 0;
         let mut applied = Vec::new();
         let input: Vec<u8> = match name {
+            "grep" | "glob" => {
+                let root = search_root(&paths, args.get("path").and_then(Value::as_str))?;
+                if self.executor.config.builtin_search_mode == BuiltinSearchMode::Host {
+                    let limit = self.policy.output_limit_bytes.min(MAX_RESULT_BYTES);
+                    let name = name.to_owned();
+                    return tokio::task::spawn_blocking(move || {
+                        let result = r_runtime_search::search(
+                            &name,
+                            &args,
+                            &root,
+                            || cancellation.is_cancelled(),
+                            limit,
+                        );
+                        search_result(&name, result)
+                    })
+                    .await
+                    .map_err(|_| SandboxError::Worker("search task failed".into()))?;
+                }
+                serde_json::to_vec(&(root, args)).map_err(|_| SandboxError::InvalidResult)?
+            }
             "apply_patch" => {
                 let changes = args
                     .get("changes")
                     .and_then(Value::as_array)
                     .ok_or_else(|| {
-                        SandboxError::InvalidPolicy("apply_patch requires a changes array".into())
+                        SandboxError::InvalidArgument("apply_patch requires a changes array".into())
                     })?;
                 if changes.is_empty() || changes.len() > 10_000 {
-                    return Err(SandboxError::InvalidPolicy(
+                    return Err(SandboxError::InvalidArgument(
                         "apply_patch needs between 1 and 10000 changes".into(),
                     ));
                 }
@@ -377,10 +421,10 @@ impl BuiltinSource {
                 push_u32(&mut data, changes.len() as u32);
                 for change in changes {
                     let object = change.as_object().ok_or_else(|| {
-                        SandboxError::InvalidPolicy("each change must be an object".into())
+                        SandboxError::InvalidArgument("each change must be an object".into())
                     })?;
                     let path = object.get("path").and_then(Value::as_str).ok_or_else(|| {
-                        SandboxError::InvalidPolicy("each change needs a path".into())
+                        SandboxError::InvalidArgument("each change needs a path".into())
                     })?;
                     check_path(&paths, path, true)?;
                     let delete = object
@@ -396,7 +440,7 @@ impl BuiltinSource {
                         .unwrap_or(false);
                     let action = if delete {
                         if content.is_some() || old.is_some() || new.is_some() || replace_all {
-                            return Err(SandboxError::InvalidPolicy(
+                            return Err(SandboxError::InvalidArgument(
                                 "delete cannot combine with content or edit fields".into(),
                             ));
                         }
@@ -405,7 +449,7 @@ impl BuiltinSource {
                         "delete"
                     } else if let Some(content) = content {
                         if old.is_some() || new.is_some() || replace_all {
-                            return Err(SandboxError::InvalidPolicy(
+                            return Err(SandboxError::InvalidArgument(
                                 "content cannot combine with edit fields".into(),
                             ));
                         }
@@ -415,12 +459,12 @@ impl BuiltinSource {
                         "write"
                     } else {
                         let old = old.ok_or_else(|| {
-                            SandboxError::InvalidPolicy(
+                            SandboxError::InvalidArgument(
                                 "change needs content, old_string/new_string, or delete".into(),
                             )
                         })?;
                         let new = new.ok_or_else(|| {
-                            SandboxError::InvalidPolicy(
+                            SandboxError::InvalidArgument(
                                 "change needs content, old_string/new_string, or delete".into(),
                             )
                         })?;
@@ -440,12 +484,14 @@ impl BuiltinSource {
                     .as_str()
                     .ok_or(SandboxError::InvalidResult)?;
                 if command.contains('\0') {
-                    return Err(SandboxError::InvalidPolicy("invalid NUL in command".into()));
+                    return Err(SandboxError::InvalidArgument(
+                        "invalid NUL in command".into(),
+                    ));
                 }
                 let cwd = match args.get("cwd").and_then(Value::as_str) {
                     Some(cwd) => {
                         if cwd.contains('\0') {
-                            return Err(SandboxError::InvalidPolicy("invalid NUL in cwd".into()));
+                            return Err(SandboxError::InvalidArgument("invalid NUL in cwd".into()));
                         }
                         check_path(&paths, cwd, false)?;
                         cwd
@@ -460,7 +506,7 @@ impl BuiltinSource {
                 let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1);
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(0);
                 if offset == 0 || args.get("limit").is_some_and(|v| v.as_u64() == Some(0)) {
-                    return Err(SandboxError::InvalidPolicy(
+                    return Err(SandboxError::InvalidArgument(
                         "offset and limit must be positive".into(),
                     ));
                 }
@@ -485,7 +531,7 @@ impl BuiltinSource {
                     .as_str()
                     .ok_or(SandboxError::InvalidResult)?;
                 if path.contains('\0') || old.contains('\0') || new.contains('\0') {
-                    return Err(SandboxError::InvalidPolicy(
+                    return Err(SandboxError::InvalidArgument(
                         "edit_file arguments cannot contain NUL".into(),
                     ));
                 }
@@ -538,6 +584,14 @@ impl BuiltinSource {
             return Err(SandboxError::Worker(file_error(stderr)));
         }
         match name {
+            "grep" | "glob" => {
+                if truncated {
+                    return Err(SandboxError::OutputLimit);
+                }
+                let result =
+                    serde_json::from_slice(&stdout).map_err(|_| SandboxError::InvalidResult)?;
+                search_result(name, result)
+            }
             "write_file" => Ok(json!({"bytes_written":bytes_written})),
             "apply_patch" => Ok(json!({"applied": applied})),
             "edit_file" => {
@@ -674,7 +728,7 @@ impl BashSession {
     ) -> Result<SessionOutput, SandboxError> {
         let bytes = command.as_bytes();
         if bytes.len() > 1024 * 1024 {
-            return Err(SandboxError::InvalidPolicy(
+            return Err(SandboxError::InvalidArgument(
                 "session command exceeds 1 MiB".into(),
             ));
         }
@@ -760,7 +814,7 @@ fn validate_session_name(name: &str) -> Result<(), SandboxError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err(SandboxError::InvalidPolicy(
+        return Err(SandboxError::InvalidArgument(
             "session name must match [A-Za-z0-9_-]{1,64}".into(),
         ));
     }
@@ -791,9 +845,26 @@ fn push_bytes(buffer: &mut Vec<u8>, value: &[u8]) {
     buffer.extend_from_slice(value);
 }
 
-const MAX_SEARCH_FILE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_SEARCH_MATCHES: usize = 1000;
+#[cfg(target_os = "linux")]
+fn search_result(
+    name: &str,
+    result: Result<r_runtime_search::SearchResult, r_runtime_search::SearchError>,
+) -> Result<Value, SandboxError> {
+    use r_runtime_search::{SearchError, SearchResult};
+    let result = result.map_err(|error| match error {
+        SearchError::InvalidPolicy(message) => SandboxError::InvalidArgument(message),
+        SearchError::InvalidResult => SandboxError::InvalidResult,
+        SearchError::Cancelled => SandboxError::Cancelled,
+    })?;
+    match (name, &result) {
+        ("grep", SearchResult::Grep { .. }) | ("glob", SearchResult::Glob { .. }) => {
+            serde_json::to_value(result).map_err(|_| SandboxError::InvalidResult)
+        }
+        _ => Err(SandboxError::InvalidResult),
+    }
+}
 
+#[cfg(target_os = "linux")]
 fn search_root(paths: &ResolvedPaths, requested: Option<&str>) -> Result<PathBuf, SandboxError> {
     let root = match requested {
         Some(path) => {
@@ -805,181 +876,12 @@ fn search_root(paths: &ResolvedPaths, requested: Option<&str>) -> Result<PathBuf
             .first()
             .map(|(root, _)| root.path.clone())
             .ok_or_else(|| {
-                SandboxError::InvalidPolicy(
+                SandboxError::InvalidArgument(
                     "search requires an absolute path under a granted root".into(),
                 )
             })?,
     };
-    let canonical = std::fs::canonicalize(&root)
-        .map_err(|_| SandboxError::InvalidPolicy("search path does not exist".into()))?;
-    let allowed = paths
-        .mounts
-        .iter()
-        .any(|(mount, _)| canonical.starts_with(&mount.path));
-    if !allowed {
-        return Err(SandboxError::InvalidPolicy(
-            "search path resolves outside granted roots".into(),
-        ));
-    }
     Ok(root)
-}
-
-fn build_walker(root: &Path) -> ignore::Walk {
-    ignore::WalkBuilder::new(root)
-        .follow_links(false)
-        .hidden(true)
-        .git_ignore(true)
-        .git_exclude(true)
-        .require_git(false)
-        .same_file_system(true)
-        .build()
-}
-
-fn native_search(
-    name: &str,
-    args: &Value,
-    paths: &ResolvedPaths,
-    cancellation: &CancellationToken,
-    output_limit: usize,
-) -> Result<Value, SandboxError> {
-    let root = search_root(paths, args.get("path").and_then(Value::as_str))?;
-    let mut remaining = output_limit;
-    let mut items = Vec::new();
-    let mut truncated = false;
-    if name == "grep" {
-        let pattern = args["pattern"]
-            .as_str()
-            .ok_or(SandboxError::InvalidResult)?;
-        let regex = regex::RegexBuilder::new(pattern)
-            .case_insensitive(
-                args.get("case_insensitive")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            )
-            .build()
-            .map_err(|error| SandboxError::InvalidPolicy(format!("invalid regex: {error}")))?;
-        let glob = match args
-            .get("glob")
-            .and_then(Value::as_str)
-            .filter(|g| !g.is_empty())
-        {
-            Some(pattern) => Some(
-                globset::GlobBuilder::new(pattern)
-                    .build()
-                    .map_err(|error| SandboxError::InvalidPolicy(format!("invalid glob: {error}")))?
-                    .compile_matcher(),
-            ),
-            None => None,
-        };
-        'outer: for entry in build_walker(&root) {
-            if cancellation.is_cancelled() {
-                return Err(SandboxError::Cancelled);
-            }
-            let Ok(entry) = entry else { continue };
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let path = entry.path();
-            if let Some(matcher) = &glob {
-                let relative = path.strip_prefix(&root).unwrap_or(path);
-                let relative_string = relative.to_string_lossy().replace('\\', "/");
-                let matches = if pattern.contains('/') {
-                    matcher.is_match(relative_string.as_str())
-                } else {
-                    matcher.is_match(
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .as_ref(),
-                    ) || matcher.is_match(relative_string.as_str())
-                };
-                if !matches {
-                    continue;
-                }
-            }
-            if entry
-                .metadata()
-                .ok()
-                .is_some_and(|meta| meta.len() > MAX_SEARCH_FILE_BYTES)
-            {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            if bytes.contains(&0) {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            for (index, line) in text.lines().enumerate() {
-                if !regex.is_match(line) {
-                    continue;
-                }
-                let text: String = line.chars().take(500).collect();
-                let item = json!({
-                    "path": path.to_string_lossy(),
-                    "line": index + 1,
-                    "text": text,
-                });
-                let size = serde_json::to_string(&item)
-                    .map(|value| value.len() + 1)
-                    .unwrap_or(0);
-                if size > remaining || items.len() >= MAX_SEARCH_MATCHES {
-                    truncated = true;
-                    break 'outer;
-                }
-                remaining -= size;
-                items.push(item);
-            }
-        }
-        Ok(json!({"matches": items, "truncated": truncated}))
-    } else {
-        let pattern = args["pattern"]
-            .as_str()
-            .ok_or(SandboxError::InvalidResult)?;
-        let glob = globset::GlobBuilder::new(pattern)
-            .build()
-            .map_err(|error| SandboxError::InvalidPolicy(format!("invalid glob: {error}")))?
-            .compile_matcher();
-        let has_slash = pattern.contains('/');
-        for entry in build_walker(&root) {
-            if cancellation.is_cancelled() {
-                return Err(SandboxError::Cancelled);
-            }
-            let Ok(entry) = entry else { continue };
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let path = entry.path();
-            let relative = path.strip_prefix(&root).unwrap_or(path);
-            let relative_string = relative.to_string_lossy().replace('\\', "/");
-            let matches = if has_slash {
-                glob.is_match(relative_string.as_str())
-                    || glob.is_match(path.to_string_lossy().as_ref())
-            } else {
-                glob.is_match(
-                    path.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .as_ref(),
-                ) || glob.is_match(relative_string.as_str())
-            };
-            if !matches {
-                continue;
-            }
-            let item = path.to_string_lossy().into_owned();
-            let size = json!(item).to_string().len() + 1;
-            if size > remaining || items.len() >= MAX_SEARCH_MATCHES {
-                truncated = true;
-                break;
-            }
-            remaining -= size;
-            items.push(Value::String(item));
-        }
-        Ok(json!({"paths": items, "truncated": truncated}))
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1084,7 +986,7 @@ fn check_path(paths: &ResolvedPaths, path: &str, write: bool) -> Result<(), Sand
         || (write && (path.ends_with('/') || path.ends_with("/.")))
         || target.components().any(|c| c == Component::ParentDir)
     {
-        return Err(SandboxError::InvalidPolicy(
+        return Err(SandboxError::InvalidArgument(
             "expected an absolute path without '..' or NUL and a file name for writes".into(),
         ));
     }
@@ -1097,10 +999,10 @@ fn check_path(paths: &ResolvedPaths, path: &str, write: bool) -> Result<(), Sand
     {
         Some((_, true)) => Ok(()),
         Some(_) if !write => Ok(()),
-        _ if write => Err(SandboxError::InvalidPolicy(
+        _ if write => Err(SandboxError::InvalidArgument(
             "write_file requires a path inside write_roots".into(),
         )),
-        _ => Err(SandboxError::InvalidPolicy(
+        _ => Err(SandboxError::InvalidArgument(
             "path outside read_roots and write_roots".into(),
         )),
     }
@@ -1137,9 +1039,11 @@ pub(super) fn configure(
     };
     let failed = |_| SandboxError::Setup("could not prepare builtin worker".into());
     let mut worker = tempfile::tempfile().map_err(failed)?;
-    worker
-        .write_all(include_bytes!(concat!(env!("OUT_DIR"), "/worker")))
-        .map_err(failed)?;
+    let binary: &[u8] = match name {
+        "grep" | "glob" => include_bytes!(concat!(env!("OUT_DIR"), "/search-worker")),
+        _ => include_bytes!(concat!(env!("OUT_DIR"), "/worker")),
+    };
+    worker.write_all(binary).map_err(failed)?;
     worker.rewind().map_err(failed)?;
     command
         .args(["--perms", "0555", "--ro-bind-data"])

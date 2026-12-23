@@ -39,6 +39,41 @@ pub struct SandboxPolicy {
     pub open_file_limit: u64,
 }
 
+impl SandboxPolicy {
+    pub const ROOT_CONFLICT_ERROR: &'static str = "a filesystem root cannot be in both read_roots and write_roots; write_roots already grants read access, so do not repeat the same path in read_roots";
+
+    pub fn validate_roots(&self) -> Result<(), &'static str> {
+        let read: std::collections::HashSet<_> =
+            self.read_roots.iter().map(|r| normalize_root(r)).collect();
+        if self
+            .write_roots
+            .iter()
+            .any(|w| read.contains(&normalize_root(w)))
+        {
+            return Err(Self::ROOT_CONFLICT_ERROR);
+        }
+        Ok(())
+    }
+}
+
+fn normalize_root(raw: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(raw);
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 impl Default for SandboxPolicy {
     fn default() -> Self {
         Self {
@@ -96,6 +131,22 @@ pub enum RuntimeEvent {
     },
     ModelStarted {
         turn: u32,
+        /// Estimated input tokens (history plus tool definitions) for this request.
+        estimated_input_tokens: usize,
+    },
+    ContextCompacted {
+        turn: u32,
+        /// `summary` when a model summary replaced old messages, `hook` when a
+        /// custom compaction hook replaced them, or `truncate` when the sliding
+        /// window dropped them instead.
+        method: String,
+        before_tokens: usize,
+        after_tokens: usize,
+        /// Truncation only: `summary_skipped`, `summary_failed`,
+        /// `summary_oversized`, `hook_skipped`, `hook_failed`, or
+        /// `hook_oversized`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<String>,
     },
     ModelFinished {
         turn: u32,
@@ -141,6 +192,8 @@ pub enum RuntimeEvent {
     },
     RunFailed {
         message: String,
+        #[serde(default)]
+        code: String,
     },
 }
 
@@ -170,6 +223,49 @@ pub struct RunResult {
     pub usage: Option<ModelTokenUsage>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryFormat {
+    /// Strict 4-field JSON object (`goal`, `tool_results`, `decisions`, `pending`).
+    #[default]
+    Json,
+    /// Bounded plain-text summary (also accepts valid 4-field JSON).
+    Text,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionConfig {
+    /// Optional custom domain instructions for model-driven context compaction.
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// Output format accepted for model-driven compaction summaries.
+    #[serde(default)]
+    pub summary_format: SummaryFormat,
+}
+
+impl CompactionConfig {
+    pub const MAX_INSTRUCTIONS_CHARS: usize = 4096;
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(instructions) = &self.instructions {
+            if instructions.contains('\0') {
+                return Err("compaction instructions must not contain NUL bytes".into());
+            }
+            if instructions.trim().is_empty() {
+                return Err("compaction instructions must not be empty".into());
+            }
+            if instructions.chars().count() > Self::MAX_INSTRUCTIONS_CHARS {
+                return Err(format!(
+                    "compaction instructions must not exceed {} characters",
+                    Self::MAX_INSTRUCTIONS_CHARS
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RuntimeConfig {
     #[serde(default)]
@@ -193,6 +289,8 @@ pub struct RuntimeConfig {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub compaction: CompactionConfig,
 }
 
 impl Default for RuntimeConfig {
@@ -208,6 +306,7 @@ impl Default for RuntimeConfig {
             max_concurrency: default_max_concurrency(),
             temperature: None,
             max_tokens: None,
+            compaction: CompactionConfig::default(),
         }
     }
 }
@@ -238,4 +337,66 @@ fn default_max_tool_calls() -> u32 {
 
 fn default_max_concurrency() -> usize {
     4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_policy_rejects_same_root_in_read_and_write() {
+        let policy = SandboxPolicy {
+            read_roots: vec!["/nonexistent/workspace/".into()],
+            write_roots: vec!["/nonexistent/workspace".into()],
+            ..SandboxPolicy::default()
+        };
+        let err = policy.validate_roots().unwrap_err();
+        assert!(err.contains("write_roots already grants read access"));
+
+        let nested = SandboxPolicy {
+            read_roots: vec!["/nonexistent/workspace/protected".into()],
+            write_roots: vec!["/nonexistent/workspace".into()],
+            ..SandboxPolicy::default()
+        };
+        assert!(nested.validate_roots().is_ok());
+    }
+
+    #[test]
+    fn compaction_config_validation_and_defaults() {
+        let default_cfg: RuntimeConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_cfg.compaction, CompactionConfig::default());
+        assert_eq!(default_cfg.compaction.summary_format, SummaryFormat::Json);
+        assert!(default_cfg.compaction.instructions.is_none());
+        assert!(default_cfg.compaction.validate().is_ok());
+
+        let valid = CompactionConfig {
+            instructions: Some("Keep SQL queries and error codes.".into()),
+            summary_format: SummaryFormat::Text,
+        };
+        assert!(valid.validate().is_ok());
+
+        let empty = CompactionConfig {
+            instructions: Some("   \n\t ".into()),
+            summary_format: SummaryFormat::Json,
+        };
+        assert!(empty.validate().unwrap_err().contains("empty"));
+
+        let nul = CompactionConfig {
+            instructions: Some("keep\0facts".into()),
+            summary_format: SummaryFormat::Json,
+        };
+        assert!(nul.validate().unwrap_err().contains("NUL"));
+
+        let exact_limit = CompactionConfig {
+            instructions: Some("a".repeat(CompactionConfig::MAX_INSTRUCTIONS_CHARS)),
+            summary_format: SummaryFormat::Json,
+        };
+        assert!(exact_limit.validate().is_ok());
+
+        let too_long = CompactionConfig {
+            instructions: Some("a".repeat(CompactionConfig::MAX_INSTRUCTIONS_CHARS + 1)),
+            summary_format: SummaryFormat::Json,
+        };
+        assert!(too_long.validate().unwrap_err().contains("4096"));
+    }
 }

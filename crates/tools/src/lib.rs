@@ -38,13 +38,21 @@ pub enum ToolError {
 }
 
 impl ToolError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::WorkerFailedToStart { .. } => "worker_failed_to_start",
+            Self::Timeout(_) => "tool_timeout",
+            Self::Cancelled(_) => "tool_cancelled",
+            Self::Denied { .. } => "tool_denied",
+            _ => "tool_error",
+        }
+    }
+
     pub fn failure(&self) -> ToolFailure {
-        let (category, code) = match self {
-            Self::WorkerFailedToStart { .. } => ("tool_error", "worker_failed_to_start"),
-            Self::Timeout(_) => ("tool_timeout", "tool_timeout"),
-            Self::Cancelled(_) => ("tool_error", "tool_cancelled"),
-            Self::Denied { .. } => ("tool_error", "tool_denied"),
-            _ => ("tool_error", "tool_error"),
+        let code = self.code();
+        let category = match code {
+            "tool_timeout" => "tool_timeout",
+            _ => "tool_error",
         };
         ToolFailure {
             category: category.into(),
@@ -159,6 +167,9 @@ fn validate_spec(spec: &PythonToolSpec) -> Result<(), ToolError> {
             "tool output limit must be between 1 byte and 16 MiB".to_owned(),
         ));
     }
+    spec.sandbox
+        .validate_roots()
+        .map_err(|msg| ToolError::InvalidRegistration(msg.to_owned()))?;
     validator_for(&spec.input_schema)
         .map_err(|_| ToolError::InvalidRegistration("invalid input schema".to_owned()))?;
     Ok(())
@@ -627,6 +638,15 @@ mod tests {
             ToolRegistry::new(vec![spec(), spec()]),
             Err(ToolError::InvalidRegistration(_))
         ));
+        let mut conflicting = spec();
+        conflicting.sandbox.read_roots = vec!["/tmp/same".into()];
+        conflicting.sandbox.write_roots = vec!["/tmp/same".into()];
+        let err = ToolRegistry::new(vec![conflicting]).err().unwrap();
+        assert!(matches!(err, ToolError::InvalidRegistration(_)));
+        assert!(
+            err.to_string()
+                .contains("write_roots already grants read access")
+        );
     }
 
     #[tokio::test]
