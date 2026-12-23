@@ -115,6 +115,11 @@ updates, iterate over `runtime.stream(prompt)` with `async for`. A model
 can recover from tool failures. Inspect `tool_finished` events for
 [error codes and diagnostics](docs/architecture.md#consuming-results).
 
+Long runs can make an extra model request to summarize older tool exchanges
+when the estimated input exceeds `max_context_tokens` (default 32,768).
+The latest exchange stays intact. A failed summary falls back to dropping
+older exchanges. See [context limits and costs](docs/architecture.md#context-window).
+
 ## Choose where tools run
 
 | Registration | Where it runs | When to use it |

@@ -79,8 +79,10 @@ Seven Rust crates (workspace members) plus one Python package:
   `sysconfig.get_paths()`'s four dirs — a uv/pyenv/conda interpreter keeps `libpythonX.Y.so`
   outside those four dirs, and missing it crashes the worker with an unhelpful
   `worker exited with status 1`. Current fix: also bind `sys.base_prefix`/`sys.prefix`.
-- **`crates/core`** — `AgentRuntime<E>`, the model-call ↔ tool-call loop itself, generic over
-  `ToolExecutor` so it never talks to bubblewrap directly.
+- **`crates/core`** — `AgentRuntime` drives model turns and dispatches tools via `ToolScheduler`.
+  `context.rs` keeps prompts and the latest complete exchange, optionally replacing older
+  exchanges with a bounded, tool-free summary. Checkpoint validation accepts one such
+  assistant message after the user prompt. Exclude it from answer text and turn counters.
 - **`crates/runtime`** — the PyO3 boundary (`_native` cdylib): `PyNativeRuntime`, `PyRunStream`,
   and `PythonModelProvider` (lets a Python-side `ModelAdapter` act as a `ModelProvider`, for
   providers not yet ported to native Rust — extra GIL/asyncio overhead vs. a native provider).

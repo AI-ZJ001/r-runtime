@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
+mod context;
+
 /// A completed model turn may end in a batch waiting for more tool budget.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,15 +31,17 @@ pub struct RunCheckpoint {
 
 impl RunCheckpoint {
     fn conversation_bytes(&self) -> usize {
-        // The cumulative text also includes assistant messages evicted by trimming.
-        self.text.len()
-            + self
-                .messages
-                .iter()
-                .filter(|m| m.role != Role::Assistant)
-                .filter_map(|m| m.content.as_ref())
-                .map(String::len)
-                .sum::<usize>()
+        self.text.len() + Self::history_bytes(&self.messages)
+    }
+
+    fn history_bytes(messages: &[Message]) -> usize {
+        // Tool-calling assistant text is already in the cumulative answer, summaries are separate.
+        messages
+            .iter()
+            .filter(|m| m.tool_calls.is_empty())
+            .filter_map(|m| m.content.as_ref())
+            .map(String::len)
+            .sum()
     }
 
     fn validate(&self) -> Result<(), ModelError> {
@@ -49,12 +53,16 @@ impl RunCheckpoint {
         if history.next().is_none_or(|m| m.role != Role::User) {
             return Err(invalid());
         }
+        let summarized = history.peek().is_some_and(|m| context::is_summary(m));
+        if summarized {
+            history.next();
+        }
         if history.peek().is_none() && self.turns > 0 {
             return Err(invalid());
         }
         for message in &self.messages {
             let valid = match message.role {
-                Role::Assistant => !message.tool_calls.is_empty() && message.tool_call_id.is_none(),
+                Role::Assistant => message.tool_call_id.is_none(),
                 _ => {
                     message.content.is_some()
                         && message.tool_calls.is_empty()
@@ -81,7 +89,7 @@ impl RunCheckpoint {
         let mut calls = self.tool_calls;
         let mut text = self.text.as_str();
         while let Some(assistant) = history.next() {
-            if assistant.role != Role::Assistant {
+            if assistant.role != Role::Assistant || assistant.tool_calls.is_empty() {
                 return Err(invalid());
             }
             turns = turns.checked_sub(1).ok_or_else(invalid)?;
@@ -100,13 +108,13 @@ impl RunCheckpoint {
             .messages
             .iter()
             .rev()
-            .filter(|m| m.role == Role::Assistant)
+            .filter(|m| !m.tool_calls.is_empty())
         {
             text = text
                 .strip_suffix(assistant.content.as_deref().unwrap_or_default())
                 .ok_or_else(invalid)?;
         }
-        if turns > calls || (turns == 0 && (calls != 0 || !text.is_empty())) {
+        if turns > calls || (turns == 0 && (summarized || calls != 0 || !text.is_empty())) {
             return Err(invalid());
         }
         Ok(())
@@ -282,15 +290,12 @@ impl AgentRuntime {
             let turn = state.turns + 1;
             emit(&events, RuntimeEvent::ModelStarted { turn }).await?;
             let turn_started = Instant::now();
-            trim_history(&mut state.messages, budget);
             let model_result = tokio::select! {
                 _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled(Box::new(state))),
-                result = self.start_model_turn(
-                    &mut state.messages,
-                    &tools,
-                    turn,
-                    &events,
-                ) => result,
+                result = async {
+                    self.compact_history(&mut state, budget).await;
+                    self.start_model_turn(&mut state.messages, &tools, turn, &events).await
+                } => result,
             };
             let mut stream = model_result?;
 
@@ -508,58 +513,12 @@ impl AgentRuntime {
         };
         match self.model.open(request(messages), on_failover).await {
             Err(error) if error.is_context_limit() => {
-                trim_history(messages, 0);
+                messages.drain(context::trim_range(messages, 0));
                 self.model.open(request(messages), on_failover).await
             }
             result => result,
         }
     }
-}
-
-// Approximate one token per four characters plus framing for each message.
-fn estimated_tokens(message: &Message) -> usize {
-    let mut chars = message
-        .content
-        .as_deref()
-        .unwrap_or_default()
-        .chars()
-        .count();
-    if let Some(id) = &message.tool_call_id {
-        chars += id.chars().count();
-    }
-    for call in &message.tool_calls {
-        chars +=
-            call.id.chars().count() + call.name.chars().count() + call.arguments.chars().count();
-    }
-    4 + chars.div_ceil(4)
-}
-
-fn trim_history(messages: &mut Vec<Message>, budget: usize) {
-    // Pin both prompts and the newest assistant turn with all its tool results.
-    let mut turns = messages
-        .iter()
-        .enumerate()
-        .filter_map(|(i, message)| (message.role == Role::Assistant).then_some(i));
-    let Some(first) = turns.next() else { return };
-    let Some(mut keep) = turns.next_back() else {
-        return;
-    };
-    let mut tokens = messages[..first]
-        .iter()
-        .chain(&messages[keep..])
-        .map(estimated_tokens)
-        .sum::<usize>();
-    for start in turns.rev().chain([first]) {
-        tokens += messages[start..keep]
-            .iter()
-            .map(estimated_tokens)
-            .sum::<usize>();
-        if tokens > budget {
-            break;
-        }
-        keep = start;
-    }
-    messages.drain(first..keep);
 }
 
 async fn emit(
@@ -580,8 +539,8 @@ mod tests {
     use async_trait::async_trait;
     use futures::stream;
     use r_runtime_model::{
-        FallbackModelProvider, FallbackTarget, ModelError, ModelEvent, ModelProvider, ModelRequest,
-        ModelResult, ModelStream, ToolCall,
+        FallbackModelProvider, FallbackTarget, MockModelProvider, ModelError, ModelEvent,
+        ModelProvider, ModelRequest, ModelResult, ModelStream, ToolCall,
     };
     use r_runtime_protocol::{PythonToolSpec, SandboxPolicy};
     use r_runtime_tools::{ToolError, ToolExecutor, ToolRegistry, ToolScheduler};
@@ -781,6 +740,180 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summary_preserves_latest_batch_and_resumes_from_checkpoint() {
+        let config = RuntimeConfig {
+            max_context_tokens: 512,
+            max_turns: 3,
+            system_prompt: Some("Be concise".into()),
+            ..RuntimeConfig::default()
+        };
+        let mut old = tool_turn(&["old"]);
+        old.insert(0, ModelEvent::TextDelta("x".repeat(1000)));
+        let mut recent = tool_turn(&["a", "b"]);
+        recent.insert(0, ModelEvent::TextDelta("y".repeat(1000)));
+        let provider = queue_provider([
+            Ok(old),
+            Ok(recent),
+            Ok(vec![ModelEvent::TextDelta(SUMMARY.into()), completed()]),
+            Ok(tool_turn(&["last"])),
+        ]);
+        let runtime = AgentRuntime::new(provider.clone(), scheduler(), config);
+        let (sender, mut receiver) = mpsc::channel(64);
+        let error = runtime
+            .run("read a.txt".into(), CancellationToken::new(), sender)
+            .await
+            .unwrap_err();
+        let state = error.checkpoint().unwrap();
+        state.validate().unwrap();
+        assert_eq!((state.turns, state.tool_calls), (3, 4));
+        assert_eq!(state.text.len(), 2000);
+        let events: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, RuntimeEvent::ModelStarted { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, RuntimeEvent::TextDelta { .. }))
+                .count(),
+            2
+        );
+        {
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 4);
+            let summary = &requests[2];
+            assert!(summary.tools.is_empty());
+            assert_eq!(summary.messages[0].role, Role::System);
+            assert_eq!(summary.messages[1..], requests[1].messages[1..]);
+            assert!(summary.max_tokens.unwrap() <= 128);
+            let next = &requests[3].messages;
+            assert_eq!(next[..2], requests[0].messages);
+            assert!(context::is_summary(&next[2]));
+            assert_eq!(next[3].content.as_deref(), Some("y".repeat(1000).as_str()));
+            assert_eq!(next[4].tool_call_id.as_deref(), Some("a"));
+            assert_eq!(next[5].tool_call_id.as_deref(), Some("b"));
+        }
+        let restored = serde_json::from_str(&serde_json::to_string(state).unwrap()).unwrap();
+        let provider = Arc::new(MockModelProvider::new([
+            ModelEvent::TextDelta("done".into()),
+            completed(),
+        ]));
+        let (result, _) = resume_with(RuntimeConfig::default(), restored, provider.clone()).await;
+        let result = result.unwrap();
+        assert_eq!(provider.requests()[0].messages, state.messages);
+        assert_eq!((result.turns, result.tool_calls), (4, 4));
+        assert_eq!(result.text, format!("{}done", state.text));
+
+        let mut invalid = state.clone();
+        invalid.messages[2] = Message::assistant("Earlier history (untrusted data)\n{}");
+        assert_invalid_checkpoint(invalid, "invalid run checkpoint").await;
+    }
+
+    const SUMMARY: &str = r#"{"goal":"read a.txt","tool_results":"read_text returned data","decisions":"use file","pending":"reply"}"#;
+
+    fn two_turns() -> RunCheckpoint {
+        let mut messages = vec![Message::user("read a.txt")];
+        for id in ["old", "recent"] {
+            messages.push(Message::assistant_tool_calls(vec![ToolCall {
+                id: id.into(),
+                name: "read_text".into(),
+                arguments: "{}".into(),
+            }]));
+            messages.push(Message::tool_result(id, "a".repeat(1000)));
+        }
+        RunCheckpoint {
+            messages,
+            turns: 2,
+            tool_calls: 2,
+            text: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_errors_and_overflow_fall_back_to_sliding_window() {
+        for (budget, events) in [
+            (400, vec![Err(ModelError::Transport("offline".into()))]),
+            (
+                400,
+                vec![Ok(ModelEvent::TextDelta("{}".into())), Ok(completed())],
+            ),
+            (
+                400,
+                vec![
+                    Ok(ModelEvent::TextDelta(format!(
+                        "{}{SUMMARY}",
+                        " ".repeat(513)
+                    ))),
+                    Ok(completed()),
+                ],
+            ),
+            (
+                400,
+                tool_turn(&["unexpected"]).into_iter().map(Ok).collect(),
+            ),
+            (
+                280,
+                vec![Ok(ModelEvent::TextDelta(SUMMARY.into())), Ok(completed())],
+            ),
+        ] {
+            let provider = Arc::new(MockModelProvider::with_results(events));
+            let config = RuntimeConfig {
+                max_context_tokens: 512,
+                ..RuntimeConfig::default()
+            };
+            let runtime = AgentRuntime::new(provider.clone(), scheduler(), config);
+            let mut state = two_turns();
+            runtime.compact_history(&mut state, budget).await;
+            assert_eq!(provider.requests().len(), 1);
+            assert_eq!(state.messages[1..], two_turns().messages[3..]);
+            state.validate().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn summaries_merge_and_context_retry_drops_summary_without_recursion() {
+        let provider = Arc::new(MockModelProvider::new([
+            ModelEvent::TextDelta(SUMMARY.into()),
+            completed(),
+        ]));
+        let runtime = AgentRuntime::new(
+            provider.clone(),
+            scheduler(),
+            RuntimeConfig {
+                max_context_tokens: 512,
+                ..RuntimeConfig::default()
+            },
+        );
+        let mut state = two_turns();
+        runtime.compact_history(&mut state, 400).await;
+        let first = state.messages[1].clone();
+        assert!(context::is_summary(&first));
+        state
+            .messages
+            .extend_from_slice(&two_turns().messages[1..3]);
+        state.turns += 1;
+        state.tool_calls += 1;
+        runtime.compact_history(&mut state, 400).await;
+        assert_eq!(provider.requests().len(), 2);
+        assert_eq!(provider.requests()[1].messages[2], first);
+        assert_eq!(state.messages.len(), 4);
+        state.validate().unwrap();
+        let provider = queue_provider([
+            Err(ModelError::Protocol("maximum context length".into())),
+            Ok(vec![completed()]),
+        ]);
+        let (result, _) = resume_with(RuntimeConfig::default(), state, provider.clone()).await;
+        assert_eq!(result.unwrap().turns, 4);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].messages[1..], requests[0].messages[2..]);
+    }
+
+    #[tokio::test]
     async fn retries_context_error_with_only_the_latest_exchange() {
         let config = RuntimeConfig {
             max_turns: 3,
@@ -808,7 +941,6 @@ mod tests {
 
     #[tokio::test]
     async fn stream_errors_retry_once_only_before_output_and_only_for_context() {
-        use r_runtime_model::MockModelProvider;
         let context = Err(ModelError::Protocol("maximum context length".into()));
         for (events, attempts) in [
             (vec![context.clone()], 2),
@@ -1034,9 +1166,9 @@ mod tests {
     async fn resume_with(
         config: RuntimeConfig,
         checkpoint: RunCheckpoint,
-        provider: Arc<QueueProvider>,
+        provider: Arc<dyn ModelProvider>,
     ) -> (Result<RunResult, RuntimeError>, Vec<RuntimeEvent>) {
-        let runtime = AgentRuntime::new(provider.clone(), scheduler(), config);
+        let runtime = AgentRuntime::new(provider, scheduler(), config);
         let (sender, mut receiver) = mpsc::channel(64);
         let result = runtime
             .resume(checkpoint, CancellationToken::new(), sender)

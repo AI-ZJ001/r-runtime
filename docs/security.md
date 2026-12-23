@@ -6,6 +6,10 @@ bubblewrap and the Linux kernel. Only the tool worker and its descendants
 run inside the sandbox. A model can request a registered tool with any
 schema-valid arguments. Keep grants small and validate business rules inside
 the tool. Anything a tool can read may reach the model in its result.
+Long runs can send prior results to the configured model again for
+[summarization](architecture.md#context-window). Treat summaries as
+untrusted model output. They may contain sensitive data or errors and
+can persist in checkpoints.
 
 | Registration | Trust and isolation | Use for |
 | --- | --- | --- |

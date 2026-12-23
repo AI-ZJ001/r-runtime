@@ -4,6 +4,32 @@ from r_runtime import ModelEvent, Runtime
 
 
 class ContextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_summary_error_falls_back_without_replaying_tools(self):
+        requests = []
+
+        class Adapter:
+            async def stream(self, request):
+                requests.append(request)
+                if len(requests) <= 2:
+                    yield ModelEvent.text_delta("x" * 1000)
+                    yield ModelEvent.tool_call(str(len(requests)), "unknown", "{}")
+                elif len(requests) == 3:
+                    yield ModelEvent.text_delta("partial summary")
+                    raise ValueError("context_length_exceeded")
+                else:
+                    yield ModelEvent.text_delta("done")
+                yield ModelEvent.completed()
+
+        runtime = Runtime(model=Adapter(), max_context_tokens=512, max_turns=3)
+        result = await runtime.run("hello")
+        self.assertEqual((result.text, result.turns, result.tool_calls), ("x" * 2000 + "done", 3, 2))
+        self.assertEqual(len(requests), 4)
+        self.assertLessEqual(requests[2].max_tokens, 128)
+        self.assertEqual(requests[2].messages[1:], requests[1].messages)
+        self.assertEqual(requests[3].messages[0], requests[0].messages[0])
+        self.assertEqual(requests[3].messages[-1]["tool_call_id"], "2")
+        self.assertEqual(len(requests[3].messages), 3)
+
     async def test_adapter_context_error_retries_with_reduced_history(self):
         requests = []
 

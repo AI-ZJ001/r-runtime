@@ -194,10 +194,28 @@ window. The estimate uses one token per four characters plus message
 overhead and includes tool definitions, arguments and results. Actual
 token counts depend on the model and language.
 
-Before each request the loop drops the oldest complete assistant/tool
-exchanges until the estimate fits. It keeps the system and user prompts
-and the newest exchange even if those alone exceed the budget. Trimming
-does not remove text from the returned answer.
+The loop keeps the original system and user prompts and at least the newest
+complete assistant turn with all its tool results, even when those alone
+exceed the budget. When older exchanges need trimming, it reserves space
+for a summary and makes at most one extra request to the configured model.
+This can add latency and cost. Python adapters receive the request too.
+
+The request contains a fixed system instruction, the original user prompt
+and the older exchanges, including any previous summary. It has no tools.
+The estimated input and requested output together must fit
+`max_context_tokens`. Output is capped at 512 tokens, one quarter of the
+context budget or `max_tokens`, whichever is smallest. Rust also bounds
+streamed text using the character estimate and waits up to 30 seconds.
+The request bypasses turn retries and cannot trigger another summary.
+
+Rust accepts only a JSON object with four nonempty strings named `goal`,
+`tool_results`, `decisions` and `pending`. It saves the summary in one
+assistant message after the original user prompt, including in checkpoints.
+Summary text never enters the returned answer, turn count or tool count.
+The turn duration includes summarization. Reported usage covers the main
+request only. If the summary request cannot fit, fails, times out or
+produces invalid or oversized output, the original sliding window drops
+the oldest complete exchanges until the estimate fits.
 
 If the provider reports a context limit before its first event, the loop
 retries once with only those retained prompts and the newest exchange.
