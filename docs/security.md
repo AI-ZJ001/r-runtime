@@ -14,7 +14,7 @@ can persist in checkpoints.
 | Registration | Trust and isolation | Use for |
 | --- | --- | --- |
 | `@tool`, `PythonTool` | Each invocation runs in a fresh Linux sandbox. Imports and annotation inference performed by your app run on the host. | Importable tools that need restricted file or network access |
-| `builtin_tools` | A fresh Linux sandbox per invocation | Explicitly enabled Bash and file operations |
+| `builtin_tools` | Sandboxed Bash and file operations, host Rust searches | Explicitly enabled Bash, files and search |
 | `McpServer` | Trusted server outside the sandbox with local account or remote service permissions | Existing services you have reviewed and filtered |
 | `HostTool(fn, trusted=True)` | Explicitly trusted, unsandboxed code in the host Python process | Closures and existing framework callbacks that need host state |
 
@@ -26,9 +26,9 @@ the additional access it receives.
 
 ## Built-in tools
 
-Only names in `builtin_tools` are registered. Each call uses the Python
+Only names in `builtin_tools` are registered. Bash and file calls use the Python
 worker's bubblewrap launcher, namespace and seccomp policies, resource
-limits and fresh scratch space. Built-ins require bubblewrap with
+limits and private scratch space. These calls require bubblewrap with
 `--perms` and `--ro-bind-data` to mount the embedded Rust worker.
 They omit Python prefixes, package and import mounts. They see system
 library directories and Bash also sees `/bin` and `/usr/bin`. System
@@ -38,16 +38,55 @@ Built-ins reject write grants overlapping their system binary or library mounts.
 File tools require an absolute path under `read_roots` or `write_roots`,
 reject `..` and symbolic links, and use the most specific matching grant.
 `write_file` requires a write grant even for paths under `/tmp`. It
-overwrites existing files and can leave partial writes on failure.
-`bash` can use every program and mount in the sandbox, including private
+writes a temporary file in the same directory and renames it over the
+target, preserving existing permission bits. A replacement creates a new
+inode. Other hard links still refer to the old inode. A hard link inside
+a grant can expose data also named outside it. Keep unrelated files and
+links out of granted directories. `bash` can use every program and mount in the sandbox, including private
 scratch space. Granting Bash can allow reading or modifying files even
 when the corresponding file tools are disabled. Avoid sensitive roots.
 
 The smaller of 4 MiB and `output_limit_bytes` bounds the escaped text
 payload. Bash uses that budget first for stdout and then stderr, with a
 64 KiB raw stderr cap. Exit status and truncation metadata are separate.
-Timeout or cancellation kills the bubblewrap process group. The private
-PID namespace and parent-death signal cover descendants in new sessions.
+One-shot calls use a private PID namespace. On cancellation or timeout
+the launcher signals bubblewrap through a pidfd when available, falling
+back to a process group signal. Cleanup can outlast the call.
+
+`apply_patch` checks grants, edit matches and delete targets before applying
+the operations in order. Each file replacement uses an atomic rename.
+Earlier changes can remain if a later operation fails.
+
+Prewarmed workers each serve one request. Shared writable mounts still
+persist. Named Bash sessions have a longer lifetime. A host-approved name
+can reuse shell state and private scratch files across runs on the same
+`Runtime`. Session commands share the shell and may affect background
+processes from earlier calls. A timeout can end the session. Keep separate
+runtimes for separate users and trust domains.
+
+`grep` and `glob` run in the host process. They check the resolved search
+root against grants and walk with symlink following disabled. Use trusted,
+stable roots. Both can return file names, including names of sensitive
+files. Only `grep` reads and filters file contents. Neither runs shell code.
+
+The opt-in `event_log` omits conversation history, tool arguments and output,
+and replaces answer text, reasoning, error messages and retry reasons with
+lengths. It retains tool names and call IDs.
+
+## Conversation data and approvals
+
+Live events expose full tool arguments and output. Returned history can
+include system prompts and sensitive results. Limit access to these values
+and avoid sending them to logs. Native OpenAI requests send a configured
+nonempty key even to local servers. Clear `OPENAI_API_KEY` before connecting
+to a keyless loopback service.
+
+Approval and completion callbacks run in the trusted host process. Validate
+the actual arguments and review the permissions of each registered source.
+Only `True` from a configured approval callback permits execution. Denial
+reasons reach the model. Hooks apply to tool calls, not to module imports,
+MCP discovery or model requests. A denied call never starts. Cancelling an
+already running tool cannot undo its side effects.
 
 ## Host tools
 
@@ -100,6 +139,9 @@ cancellation is best effort. Descendants and remote work can continue and
 side effects may already have occurred.
 
 ## What the worker can access
+
+The following mounts describe sandboxed Python calls. Bash and file tools
+use the smaller set of mounts described under [built-in tools](#built-in-tools).
 
 Supply provider credentials such as `DEEPSEEK_API_KEY` and `OPENAI_API_KEY`
 through the host environment. The native model client reads them there.
@@ -156,8 +198,11 @@ not automatically available.
 Sandbox defaults are 30 seconds wall time, 30 seconds CPU time, 1 GiB address space,
 256 MiB file size and 128 open files. The worker lowers soft and hard limits
 before importing the tool. Resource limits are per process or file. They do
-not provide aggregate CPU, memory, process-count or disk quotas. A call uses
-a fresh process and scratch space. See [latency measurements](performance.md).
+not provide aggregate quotas by default. Optional `cgroup_v2=True` requires
+delegated memory and PID controllers. The launcher configures `memory.max`
+and `pids.max` per sandbox and fails if setup fails. These limits do not
+apply to host callbacks, native searches or MCP servers. See
+[latency measurements](performance.md).
 
 For Python tools, the encoded request is capped at 1 MiB. The response is capped at 4 MiB or
 the configured output limit, whichever is smaller. Stderr is capped at

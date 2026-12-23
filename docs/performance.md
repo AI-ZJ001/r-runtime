@@ -1,27 +1,24 @@
 # Measuring sandboxed calls
 
-## Local Linux baseline
+## Local Linux measurement
 
-On December 21, 2026, one release run on an Ubuntu 26.04.1 LTS development
-host with system CPython (`/usr/bin/python3`) produced the following output.
+A release run on December 23, 2026 used the default one-shot configuration
+with `warm_pool=0` on a shared WSL2 host.
 
 ```text
-Linux 7.0.0-30-generic x86_64
-bubblewrap 0.11.1
+Linux 6.18.58.1-microsoft-standard-WSL2 x86_64
+bubblewrap 0.9.0
 rustc 1.100.1 (20ddd0171 2026-11-25)
-Python 3.14.4
-cpu=Intel(R) Core(TM) i7-10875H CPU @ 2.30GHz available_parallelism=16
-startup n=100 p50=16.82 ms p95=18.57 ms
-full-cached-probe n=100 p50=73.74 ms p95=77.92 ms
-full-first-call n=100 p50=79.04 ms p95=84.75 ms
+Python 3.12.3
+cpu=Intel(R) Core(TM) Ultra 5 225H available_parallelism=14
+startup n=100 p50=30.42 ms p95=48.12 ms
+full-cached-probe n=100 p50=111.76 ms p95=140.47 ms
+full-first-call n=100 p50=102.15 ms p95=172.99 ms
 ```
 
-The first full call had a 5.30 ms higher median than a full call with the
-capability check cached. A cached check still leaves the full cost of a
-fresh interpreter, worker imports and sandbox per tool. The minimal startup
-measurement alone would understate this workload by about 57 ms at p50.
-These differences compare separate sample sets and cannot isolate the cost
-of individual operations.
+The first-call series had a lower median and a higher p95 than the
+cached-probe series on this run. These are separate samples on a shared
+host. They do not isolate probe overhead or establish a speedup.
 
 ## Reproduce
 
@@ -66,14 +63,9 @@ The host was shared, with no CPU pinning or frequency controls. Interpreter,
 installation layout, kernel and load affect the results. The test excludes
 model calls, Python host bindings, network time and concurrent tool contention.
 
-## Isolation and reuse
+## Scope
 
-Keep one worker per call pending measurements against application latency budgets.
-Pooling a used interpreter retains module globals, imported extensions, descriptors,
-temporary files, resource limits and the previous mount view. Clearing
-`sys.modules` cannot reset that state. If startup dominates a measured workload,
-evaluate a pristine preloaded parent with a disposable child per call in a
-separate design. Each child would still need fresh namespaces, pinned policy
-mounts, private scratch space, closed inherited handles, limits and a filter
-before loading any tool code. Test cross-call isolation and teardown before
-considering a change. Explicitly shared output directories persist by design.
+The benchmark measures Python workers. It does not measure built-in file
+tools, host searches, named Bash sessions or the optional warm pool.
+A pool replenishes unused workers after a call, which can add time to
+that call. See [worker lifetime](architecture.md#worker-lifetime-and-logging).

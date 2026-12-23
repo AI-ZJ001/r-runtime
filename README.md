@@ -1,5 +1,7 @@
 # r-runtime
 
+[中文架构与能力概览](docs/overview.zh-CN.md) · [API guide](docs/architecture.md) · [Security](docs/security.md)
+
 Write an agent in Python and give it ordinary typed functions as tools.
 `Runtime` calls the model, runs the tools it requests and sends their results
 back until the model finishes. Rust handles streaming, argument validation,
@@ -9,28 +11,30 @@ to run the wheel.
 
 ## Install on Linux
 
-Use standard GIL-enabled CPython 3.11 or later. In a virtual environment,
-install a compatible wheel from your package index when available.
+Use standard GIL-enabled CPython 3.11 or later. To build from a checkout
+with Rust installed, run the following in a virtual environment.
 
 ```sh
-python -m pip install --only-binary=:all: r-runtime
+python -m pip install 'maturin>=1.9,<2'
+maturin develop --locked
 ```
 
-For an unpublished build, download or copy the Linux wheel into an empty
-directory and run `python -m pip install ./*.whl` there. The same
+If you have a prebuilt Linux wheel, install it from a directory containing
+only that wheel with `python -m pip install ./*.whl`. The same
 `cp311-abi3` wheel works across Python minor versions on a matching CPU
 and glibc platform. The Linux workflow targets manylinux_2_28 x86_64.
 Local builds can require newer glibc.
 
 **For sandboxed tools**, install bubblewrap separately (on Debian or Ubuntu,
-`sudo apt install bubblewrap`). It must support FD mounts and seccomp, and
-the kernel must permit user, PID, IPC and network namespaces. Model-only
-runs, MCP servers and trusted host callbacks work without bubblewrap.
+`sudo apt install bubblewrap`). The runtime checks for `--bind-fd`,
+`--ro-bind-fd`, `--ro-bind-data`, `--perms` and `--seccomp`. The kernel must
+permit user, PID, IPC and network namespaces. Model-only runs, MCP servers,
+host searches and trusted host callbacks work without bubblewrap.
 
 ## Run a tool without an API key
 
-The [two example files](examples/) run with `python examples/quickstart.py`
-from a checkout after installation. To try them without a checkout, save
+The [offline example](examples/quickstart.py) runs with `python examples/quickstart.py`
+from a checkout after installation. To try it without a checkout, save
 both files below in a dedicated directory. Keep secrets elsewhere because
 the worker can read the entire tool directory.
 
@@ -115,19 +119,62 @@ updates, iterate over `runtime.stream(prompt)` with `async for`. A model
 can recover from tool failures. Inspect `tool_finished` events for
 [error codes and diagnostics](docs/architecture.md#consuming-results).
 
-Long runs can make an extra model request to summarize older tool exchanges
+Long runs can make extra model requests to summarize earlier conversation turns or tool exchanges
 when the estimated input exceeds `max_context_tokens` (default 32,768).
 The latest exchange stays intact. A failed summary falls back to dropping
 older exchanges. See [context limits and costs](docs/architecture.md#context-window).
+
+## Continue a conversation
+
+Inside an async function, pass the completed history into the next call. Each call has independent
+budgets. A new system prompt replaces the one at the start of the history.
+
+```python
+first = await runtime.run("Remember the name Pine.")
+async for event in runtime.stream(
+    "What was the name?", messages=first.messages, system_prompt="Answer briefly."
+):
+    if event.type == "run_completed":
+        history = event.data["messages"]
+        print(event.data["text"], event.data["usage"])
+    elif event.type == "run_failed":
+        raise RuntimeError(event.data["message"])
+```
+
+`RunResult` and `run_completed` return the retained history after compaction
+and the sum of reported token counts for this run. Usage is `None` if the
+provider reported no counts. Keep the history private.
+
+## Connect to a local model
+
+The [interactive example](examples/interactive.py) connects to a local
+OpenAI-compatible server, asks for approval before writing in a temporary
+directory and displays tool arguments and outputs as they arrive.
+Use a server that supports streamed tool calls and `stream_options.include_usage`.
+
+```sh
+OPENAI_API_KEY='' OPENAI_BASE_URL=http://127.0.0.1:18080/v1 \
+  LOCAL_MODEL=your-model-name python examples/interactive.py
+```
+
+For OpenAI endpoints on `127.0.0.1`, `localhost` or `[::1]`, the native client
+bypasses proxies and accepts an empty or missing key. A configured key is
+still sent. Set `include_usage=True` to request token counts. A server's
+`reasoning_content` appears in separate `reasoning_delta` events.
 
 ## Choose where tools run
 
 | Registration | Where it runs | When to use it |
 | --- | --- | --- |
 | `@tool` or `PythonTool` | Fresh Linux sandbox per invocation | Importable functions with limited access to files and the network |
-| `builtin_tools` | Fresh Linux sandbox per invocation | Bash commands and text files without Python tool modules |
+| `builtin_tools` | Linux sandbox for Bash and file operations, host Rust for search | Bash, files and search without Python tool modules |
 | `McpServer` | Unsandboxed local process or remote service | A trusted server with existing tools |
 | `HostTool(fn, trusted=True)` | Unsandboxed in your Python process | Reviewed callbacks that need live application state |
+
+The asynchronous [tool hooks](docs/architecture.md#tool-approval-and-completion-hooks)
+cover all four sources. When configured, `before_tool_call(call)` must
+return `True` to approve. A reason string or `False` rejects the call with
+`tool_denied`. Waiting for approval does not use the tool timeout.
 
 ### Sandboxed Python
 
@@ -149,9 +196,9 @@ calls concurrently (default `max_concurrency=4`) and returns results in
 request order. A serial call separates parallel groups. Separate runs can
 still overlap.
 
-### Enable sandboxed built-ins
+### Enable built-in tools
 
-All four tools are off by default. Pass only the names the model needs.
+Built-ins are off by default. Enable only the tools the model needs.
 This example grants read access to an existing workspace.
 
 ```python
@@ -165,11 +212,18 @@ runtime = Runtime(
 )
 ```
 
-Use absolute paths in calls. Add `write_file` and grant a separate
-`write_roots` directory to create or overwrite files. Enabling `bash`
-allows arbitrary commands within the same policy, including writes to
-any writable mount even when `write_file` is disabled. See the
-[arguments and return values](docs/architecture.md#sandboxed-built-ins).
+Use absolute paths. Grant `write_roots` for `write_file`, `edit_file` and
+`apply_patch`. A patch can change several files in one call, but earlier
+changes can persist if a later operation fails. Enabling `bash` allows
+commands to write to any writable mount even when file tools are disabled.
+
+`read_file`, `list_dir`, `grep` and `glob` can run concurrently. Searches run
+in the host Rust process under granted roots. `grep` reads text files and
+`glob` matches paths, including names of binary files.
+
+See [built-in arguments and return values](docs/architecture.md#built-in-tools)
+for pagination, one-shot worker prewarming, named Bash sessions, optional
+cgroup v2 limits and redacted event logs.
 
 ### Mount an MCP server
 

@@ -9,12 +9,10 @@ checks require bubblewrap and [kernel support](security.md).
 
 ## From prompt to answer
 
-1. `Runtime` resolves tool directories and Python installation paths and sends
-   configuration to the extension. Rust builds a registry and selects a
-   model. Each call to `run` or `stream` creates a fresh
-   conversation. Set `Runtime(system_prompt="Be concise")` to prepend a
-   system message to each user prompt. By default only the user prompt is sent.
-   There is no persistent history.
+1. `Runtime` resolves Python installation paths only when registering
+   sandboxed Python tools. Rust validates the interpreter at Python tool
+   execution. A run starts with the supplied history, if any, and the new
+   user prompt. The application owns the history between runs.
 2. Tokio drives the loop. The default DeepSeek provider and the OpenAI
    provider both call Chat Completions in Rust. They decode SSE chunks,
    combine tool fragments by index, and emit text, tool calls and completion
@@ -25,16 +23,33 @@ checks require bubblewrap and [kernel support](security.md).
    overlap up to `max_concurrency` (default 4). Results return in request
    order. Only opt in when simultaneous calls are safe for shared resources.
 4. The first sandboxed call checks bubblewrap and namespace support.
-   Concurrent calls share the check. Each call starts a fresh sandbox.
+   Concurrent calls share the check. Only named Bash sessions reuse a running sandbox.
    For Python tools, a versioned JSON request on
    stdin identifies a module function and keyword arguments. The worker
    imports it, awaits an awaitable result if needed and returns one JSON
    frame on stdout. Python prints during invocation go to stderr.
 5. The loop sends JSON results, including tool errors, back to the model
    using the tool call ID. A turn without tool calls completes the run.
-   Defaults allow 20 model turns and 64 tool calls. Each prompt is limited
+   Defaults allow 50 model turns and 128 tool calls. Each prompt is limited
    to 1 MiB. Prompts, accumulated answer text and retained tool results
    share a 16 MiB safety limit.
+
+## Continuing a conversation
+
+`run(prompt, *, messages=(), system_prompt=None)` and `stream` accept the
+same keywords. Use `result.messages` or `event.data["messages"]` from
+`run_completed` directly. Each completed turn contains a user message,
+any assistant tool batches with matching tool results, and a final assistant
+answer. A plain history can start with
+`[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]`.
+For tool history keep the framework's message format unchanged. Incomplete
+turns are rejected. To finish a stopped run use `resume` with a trusted checkpoint.
+
+The optional first system message is replaced by this call's `system_prompt`.
+Omitting it or passing `None` selects the runtime default. With no default,
+the old system message is removed. The original list and runtime configuration
+are unchanged, including during concurrent calls. Passing history starts
+new turn, tool and token counters. Resuming retains those counters.
 
 ## Registering Python tools
 
@@ -89,7 +104,7 @@ Check file paths inside the tool if users may only access a subset.
 | Registration | Execution boundary | Typical use |
 | --- | --- | --- |
 | `@tool`, `PythonTool` | Fresh Linux sandbox per call, import by module path | Isolated file or computation tools |
-| `builtin_tools` | Fresh Linux sandbox per call with an embedded Rust worker | Bash and file operations |
+| `builtin_tools` | Sandboxed Bash and file operations, host Rust searches | Bash, files and search |
 | `McpServer` | Trusted unsandboxed stdio child or remote HTTP server | Discovery and invocation of existing server tools |
 | `HostTool(fn, trusted=True)` | Explicitly trusted unsandboxed callback in the host Python process | Closures, bound methods or existing async services |
 
@@ -98,26 +113,109 @@ be unique across sources. Argument validation, scheduling and result order
 apply to the whole batch. Registration selects the execution boundary.
 Sandbox errors never cause a fallback to a host callback.
 
-### Sandboxed built-ins
+### Tool approval and completion hooks
 
-`Runtime(builtin_tools=(), builtin_sandbox=SandboxPolicy())` adds optional
-keyword-only parameters. Existing imports, constructors, events and error
-categories remain supported. No migration or version bump is required.
-The selected names share one policy, use the catalog's JSON Schema validation
-and run serially in a batch. Omitted names remain available for other sources.
+Both hooks are optional async Python callbacks on the caller's event loop.
+They apply to all registered sources, including MCP tools by their visible
+names and pending calls on resume. Unknown tools and invalid arguments
+produce tool errors before either hook runs.
 
-| Tool | Required string arguments | JSON result |
+```python
+async def approve(call):
+    if call["name"] == "read_file":
+        return True
+    return "Only reading is approved"
+
+async def finished(call):
+    if call["error"] is None:
+        print(call["name"], call["duration_ms"])
+
+runtime = Runtime(
+    builtin_tools=("read_file", "write_file"),
+    builtin_sandbox=policy,
+    before_tool_call=approve,
+    after_tool_call=finished,
+)
+```
+
+The approval dictionary contains `tool_call_id`, `name` and decoded
+`arguments`. Changes to the dictionary cannot alter the execution request.
+Only literal `True` approves. Return `False` or a nonempty reason string to
+deny. An exception or invalid response also denies the call. The model
+receives the reason, so keep sensitive information out of it. Approval
+precedes the execution slot and `timeout_ms` timer.
+
+After sending `tool_finished`, the scheduler awaits `after_tool_call` with
+the same fields plus `output`, `error` and `duration_ms`, including for
+denials. A failed callback leaves the tool result unchanged. Parallel
+tools can have overlapping hooks. Cancelling a task or closing the stream
+interrupts pending hooks. Cleanup callbacks are therefore best effort.
+See the [interactive example](../examples/interactive.py).
+
+### Built-in tools
+
+Select names with `builtin_tools` and grant access with `builtin_sandbox`.
+The selected names share one policy and use the catalog's JSON Schema validation.
+Adjacent `read_file`, `list_dir`, `grep` and `glob` calls can overlap up to
+`max_concurrency`. Bash and mutations separate parallel groups. Omitted names
+remain available for other sources.
+
+| Tool | Arguments | JSON result |
 | --- | --- | --- |
-| `bash` | `command` | `exit_code`, `stdout`, `stderr`, `truncated` |
-| `read_file` | `path` | `content`, `truncated` |
+| `bash` | `command`, optional `cwd`, optional `session` | `exit_code`, `stdout`, `stderr`, `truncated` |
+| `read_file` | `path`, optional `offset` (1-based), `limit` (lines) | `content` (numbered lines), `start_line`, `end_line`, `total_lines`, `truncated` |
 | `write_file` | `path`, `content` | `bytes_written` |
+| `edit_file` | `path`, `old_string`, `new_string`, optional `replace_all` | `replacements` |
+| `apply_patch` | `changes`: array of write/edit/delete changes | `applied` (`path`, `action`) |
 | `list_dir` | `path` | `entries` (names in filesystem order), `truncated` |
+| `grep` | `pattern`, optional `path`, `glob`, `case_insensitive` | `matches` (`path`, `line`, `text`), `truncated` |
+| `glob` | `pattern`, optional `path` | `paths`, `truncated` |
 
-The Rust worker executes `/bin/bash -c` or handles the file operation
-directly. File paths must be absolute under resolved grants. Use the
-resolved target of any configured symlink. A nonzero command exit is a
-normal result. File operation failures produce tool errors. Text output
-uses UTF-8 with replacement for invalid bytes. See [limits and permissions](security.md#built-in-tools).
+Use absolute paths under granted roots. The default working directory is
+the first write root, otherwise the first read root, otherwise `/tmp`.
+A one-shot `bash` call runs `/bin/bash -c`. A nonzero exit is a normal result.
+
+- `read_file` numbers lines starting at 1 and rejects NUL bytes or invalid
+  UTF-8. A byte limit can cut a line short. In that case `total_lines`
+  counts the lines scanned before the cut.
+- `edit_file` accepts files up to 16 MiB. The old text must match once
+  unless `replace_all` is true. Writes use a temporary file and rename.
+- `apply_patch` accepts a `changes` list. Each entry needs an absolute
+  `path` and one of `content`, `old_string` with `new_string`, or
+  `delete: true`. Edit matches are computed before applying changes.
+  Operations run in input order. Use distinct paths. A later failure can
+  leave earlier changes in place.
+- `grep` and `glob` run in the host Rust process. Specify `path` to choose
+  a root when several are granted. Both respect ignore rules and return
+  at most 1,000 matches. `grep` skips files larger than 8 MiB, files with
+  NUL bytes and invalid UTF-8. It returns up to 500 characters per matching
+  line. `glob` matches file paths without reading file contents.
+
+#### Worker lifetime and logging
+
+By default each sandboxed invocation starts a fresh worker. With
+`warm_pool=N`, the executor replenishes up to N unused workers for the
+same worker type, policy and paths after a call. Each serves one request.
+The next pool lookup discards entries older than `warm_pool_idle_ms`
+(default 30 seconds). An idle runtime can hold workers until another
+lookup or until the runtime is released.
+
+`bash_sessions=("work",)` permits `bash` calls with `session="work"` to
+share one shell across runs of the same runtime. Calls in that session
+serialize. The directory, variables and environment persist. Use
+`await runtime.close_bash_session("work")` to discard it. The default
+`bash_session_idle_ms` is 300,000. On command timeout the worker attempts
+to stop the shell's descendants. If the shell responds, the result has
+exit code 124 and `truncated=True`. A failed session can lose its state.
+
+`cgroup_v2=True` requires a delegated cgroup. Each sandbox uses
+`memory_limit_bytes` for `memory.max` and 256 for `pids.max`.
+See [sandbox limits](security.md#limits-and-failure-behavior).
+
+`event_log="/path/events.jsonl"` enables best-effort JSONL logging. For
+streams the log records events as the caller consumes them. Text, error
+messages and retry reasons become character counts. History, tool arguments
+and output are omitted. Live events still contain sensitive data.
 
 ### Host callbacks
 
@@ -190,14 +288,15 @@ before enabling either transport.
 
 `Runtime(max_context_tokens=32_768)` sets a soft input budget. Choose a
 value that leaves room for the response (`max_tokens`) in your model's
-window. The estimate uses one token per four characters plus message
+window. The estimate uses one token per four ASCII characters or one
+non-ASCII character plus message
 overhead and includes tool definitions, arguments and results. Actual
 token counts depend on the model and language.
 
-The loop keeps the original system and user prompts and at least the newest
-complete assistant turn with all its tool results, even when those alone
-exceed the budget. When older exchanges need trimming, it reserves space
-for a summary and makes at most one extra request to the configured model.
+The loop keeps the active system and user prompts and the newest complete
+tool batch, even when those alone exceed the budget. It compacts whole
+prior user turns first, then older tool batches within the current turn
+if needed. Each step may make one extra summary request to the configured model.
 This can add latency and cost. Python adapters receive the request too.
 
 The request contains a fixed system instruction, the original user prompt
@@ -212,8 +311,9 @@ Rust accepts only a JSON object with four nonempty strings named `goal`,
 `tool_results`, `decisions` and `pending`. It saves the summary in one
 assistant message after the original user prompt, including in checkpoints.
 Summary text never enters the returned answer, turn count or tool count.
-The turn duration includes summarization. Reported usage covers the main
-request only. If the summary request cannot fit, fails, times out or
+The turn duration includes summarization. The `model_finished` usage covers
+the main request. The run total also includes reported summary usage.
+If the summary request cannot fit, fails, times out or
 produces invalid or oversized output, the original sliding window drops
 the oldest complete exchanges until the estimate fits.
 
@@ -226,7 +326,10 @@ error reaches the caller.
 ## Consuming results
 
 `await runtime.run(prompt)` drains events and returns a `RunResult` with
-`run_id`, accumulated `text`, `turns` and `tool_calls`. A failed native run
+`run_id`, accumulated `text`, `turns`, `tool_calls`, `messages` and `usage`.
+The `run_completed` event includes the same text, retained messages and usage.
+Usage sums reported `prompt_tokens`, `completion_tokens` and `total_tokens`
+and is `None` if no counts were reported. A failed native run
 raises Python's built-in `RuntimeError`. A tool failure may still yield a
 successful run if the model recovers.
 
@@ -238,8 +341,11 @@ A stalled consumer can delay the run. Dropping the native iterator signals
 cancellation. Applications should handle errors explicitly before releasing it.
 
 `model_finished` carries the turn number, end-to-end `duration_ms`, and
-`usage` when the provider reports token counts. `tool_finished` carries
-end-to-end `duration_ms` for that call. Existing event fields are unchanged.
+`usage` when the provider reports token counts. `tool_started` includes
+decoded `arguments` (possibly null for invalid calls). `tool_finished` carries
+execution `duration_ms` and decoded `output` (null on failure). It arrives
+as each call finishes. Match events by `tool_call_id`. Only the history
+given to the model waits for the batch and preserves request order.
 
 For failed calls, `tool_finished` also carries `event.data["error"]`.
 The same object reaches the model in the tool result. Its `type` remains
@@ -250,6 +356,7 @@ diagnostics and `code` to distinguish outcomes.
 | --- | --- |
 | `worker_failed_to_start` | Check bubblewrap, namespace permissions, the Python interpreter and shared libraries. A crash before replying can look like a launch failure. |
 | `tool_error` | Check the schema, import roots, dependencies and tool implementation. |
+| `tool_denied` | Check the approval decision or callback. The tool did not execute. |
 | `tool_timeout` | Reduce the requested work or review the source's timeout setting. |
 | `tool_cancelled` | Check whether the run was cancelled before retrying side effects. |
 
@@ -309,10 +416,25 @@ and a redacted reason.
 Tool timeouts are never retried automatically. They are returned to the model
 as a tool_timeout error result so it can adjust or choose another tool.
 
+## Local OpenAI-compatible servers
+
+Set `OPENAI_BASE_URL=http://127.0.0.1:18080/v1` and use
+`Runtime(provider="openai", model="your-model", include_usage=True)`.
+For `localhost`, `127.0.0.1` and `[::1]`, the client bypasses proxies and
+disables redirects. Unset or empty `OPENAI_API_KEY` omits authorization
+on these endpoints. Other OpenAI hosts require a key.
+
+`include_usage` defaults to false. Enabling it adds
+`stream_options.include_usage` to native requests. Received SSE
+`reasoning_content` becomes `reasoning_delta` with `data["text"]`, separate
+from answers and saved history. Adapters can yield
+`ModelEvent.reasoning_delta(text)`. The native DeepSeek provider keeps
+its existing disabled thinking mode.
+
 ## Ordered provider fallback
 
 Pass a nonempty list of native `(provider, model)` pairs in priority order.
-Set each provider's API key in the environment and omit the separate `model`
+Set each required API key in the environment and omit the separate `model`
 argument. A single provider string and Python adapters still work as before.
 
 ```python
@@ -348,22 +470,10 @@ existing imports, constructor calls, event and exception handling, versioning,
 and migration or deprecation guidance. Record the decision in the change and
 update the export test and this table together.
 
-Compatibility review (D2, P1.1) approved the additive `tool` function and
-optional root inference in `PythonTool.from_function`. Existing imports,
-constructors, explicit roots, events and exceptions remain supported.
-No version bump, deprecation or migration is required. A decorated name
-holds a `PythonTool`. Use `tool(fn)` to keep the original binding callable.
-
-Compatibility review (D2, P2.3) adds `McpServer` and optional keyword-only
-`Runtime` arguments `mcp_servers`, `allow_mcp_servers` and `deny_mcp_servers`.
-All existing imports, constructor calls, events and error categories remain
-supported. No version bump, migration or deprecation is required.
-
-Compatibility review (D2/D8, P3.1–P3.2) adds `HostTool` to the exports and
-accepted `tools` entries. Existing imports, constructors, events and errors
-remain supported without a version bump, migration or deprecation. To opt in
-for a reviewed callback, wrap the original callable with `trusted=True`.
-Leave isolated functions registered with `@tool` or `PythonTool`.
+Conversation history, usage and hooks keep the existing imports and
+four-argument `RunResult` construction. New options are keyword-only.
+Event consumers should allow extra fields and event types and correlate
+tool completions by ID. Use `max_concurrency=1` to serialize reads.
 
 ## Build and test on Linux
 
@@ -384,11 +494,11 @@ python -m unittest discover -s tests/integration -v
 maturin build --locked --release -i python3.11 --out dist
 ```
 
-The [Linux workflow](../.github/workflows/linux.yml) builds one
+The [Linux workflow](../.github/workflows/linux.yml) targets one
 `cp311-abi3` manylinux_2_28 x86_64 wheel using CPython 3.11. Hosted jobs
 exercise local model adapters on 3.11 and 3.14. Use trusted, disposable
 Linux x64 runners with working namespaces, procfs and bubblewrap supporting
-`--bind-fd`, `--ro-bind-fd` and seccomp for both self-hosted jobs.
+`--bind-fd`, `--ro-bind-fd`, `--ro-bind-data`, `--perms` and `--seccomp`.
 
 - `r-runtime-sandbox` needs Rust, rustfmt, Clippy and Python 3.11+ on PATH
   for workspace tests, Python unit tests and the [release benchmark](performance.md).

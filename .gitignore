@@ -1,9 +1,12 @@
 /.venv/
 /target/
+/dist/
 __pycache__/
 *.py[cod]
 *.so
 .pytest_cache/
 
-# Legacy local experiment, superseded by the credential-free quickstart.
+# Keep local experiments and credentials out of version control.
+.env
+.env.local
 /tests/python/my_test.py
