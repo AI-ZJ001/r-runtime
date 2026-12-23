@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -22,3 +22,5 @@ class RunResult:
     text: str
     turns: int
     tool_calls: int
+    messages: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    usage: dict[str, int] | None = None

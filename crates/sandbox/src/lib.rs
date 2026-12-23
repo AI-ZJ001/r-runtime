@@ -30,6 +30,9 @@ pub struct SandboxConfig {
     pub python_roots: Vec<PathBuf>,
     pub bwrap: Option<PathBuf>,
     pub worker_module: String,
+    pub warm_pool_size: usize,
+    pub warm_pool_idle_ms: u64,
+    pub cgroup_v2: bool,
 }
 
 impl SandboxConfig {
@@ -39,6 +42,9 @@ impl SandboxConfig {
             python_roots,
             bwrap: None,
             worker_module: "r_runtime._worker".to_owned(),
+            warm_pool_size: 0,
+            warm_pool_idle_ms: 30_000,
+            cgroup_v2: false,
         }
     }
 }
@@ -51,7 +57,9 @@ pub enum SandboxError {
         "bubblewrap is unavailable. Install an executable bwrap in /usr/bin, /bin or /usr/local/bin"
     )]
     BubblewrapUnavailable,
-    #[error("upgrade bubblewrap to a version supporting --ro-bind-fd, --bind-fd and --seccomp")]
+    #[error(
+        "upgrade bubblewrap to a version supporting --ro-bind-fd, --bind-fd, --ro-bind-data, --perms and --seccomp"
+    )]
     BubblewrapTooOld,
     #[error(
         "the host cannot start the Linux sandbox. Check user, PID, IPC and network namespace permissions"
@@ -81,15 +89,71 @@ pub struct SandboxedPythonExecutor {
     config: SandboxConfig,
     #[cfg(target_os = "linux")]
     bwrap: tokio::sync::OnceCell<Result<PathBuf, SandboxError>>,
+    #[cfg(target_os = "linux")]
+    pool: tokio::sync::Mutex<std::collections::HashMap<String, Vec<PreparedSandbox>>>,
+}
+
+#[cfg(target_os = "linux")]
+fn create_cgroup(
+    enabled: bool,
+    policy: &SandboxPolicy,
+) -> Result<Option<(PathBuf, std::fs::File)>, SandboxError> {
+    if !enabled {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|_| SandboxError::InvalidPolicy("cgroup v2 is unavailable".into()))?;
+    let path = content
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .ok_or_else(|| SandboxError::InvalidPolicy("cgroup v2 is not mounted".into()))?;
+    let base = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+    let dir = base.join(format!("r-runtime-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).map_err(|error| {
+        SandboxError::InvalidPolicy(format!(
+            "cannot create delegated cgroup v2 directory: {error}"
+        ))
+    })?;
+    let configured = (|| -> std::io::Result<std::fs::File> {
+        std::fs::write(
+            dir.join("memory.max"),
+            policy.memory_limit_bytes.to_string(),
+        )?;
+        std::fs::write(dir.join("pids.max"), "256")?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("cgroup.procs"))
+    })();
+    match configured {
+        Ok(file) => Ok(Some((dir, file))),
+        Err(error) => {
+            let _ = std::fs::remove_dir(&dir);
+            Err(SandboxError::InvalidPolicy(format!(
+                "cannot configure delegated cgroup v2 controllers: {error}"
+            )))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_open(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as i32;
+    if fd >= 0 {
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    } else {
+        None
+    }
 }
 
 impl SandboxedPythonExecutor {
     pub fn new(config: SandboxConfig) -> Result<Self, SandboxError> {
-        validate_interpreter(&config.python_executable, &config.python_roots)?;
         Ok(Self {
             config,
             #[cfg(target_os = "linux")]
             bwrap: tokio::sync::OnceCell::new(),
+            #[cfg(target_os = "linux")]
+            pool: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -202,10 +266,54 @@ impl SandboxedPythonExecutor {
         &self,
         policy: &SandboxPolicy,
         paths: &ResolvedPaths,
-        worker: Worker<'_>,
+        worker: Worker,
         input: &[u8],
         cancellation: CancellationToken,
     ) -> Result<Output, SandboxError> {
+        let key = if self.config.warm_pool_size > 0 {
+            Some(pool_key(&self.config, policy, paths, &worker))
+        } else {
+            None
+        };
+        let mut prepared = None;
+        if let Some(key) = &key {
+            let mut pool = self.pool.lock().await;
+            let idle = self.config.warm_pool_idle_ms as u128;
+            for list in pool.values_mut() {
+                list.retain(|candidate| candidate.created.elapsed().as_millis() < idle);
+            }
+            pool.retain(|_, list| !list.is_empty());
+            if let Some(list) = pool.get_mut(key) {
+                prepared = list.pop();
+            }
+            if pool.get(key).is_some_and(Vec::is_empty) {
+                pool.remove(key);
+            }
+        }
+        let mut prepared = match prepared {
+            Some(worker) => worker,
+            None => {
+                self.prepare_sandbox(policy, paths, &worker, cancellation.clone())
+                    .await?
+            }
+        };
+        let result = self
+            .complete_sandbox(&mut prepared, input, cancellation)
+            .await;
+        if let Some(key) = key {
+            self.replenish_pool(policy, paths, &worker, key).await;
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn prepare_sandbox(
+        &self,
+        policy: &SandboxPolicy,
+        paths: &ResolvedPaths,
+        worker: &Worker,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedSandbox, SandboxError> {
         let bwrap = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SandboxError::Cancelled),
@@ -230,7 +338,9 @@ impl SandboxedPythonExecutor {
         command.arg("--clearenv");
         let (binaries, libraries): (&[&str], &[&str]) = match worker {
             Worker::Python => (&["/usr", "/bin", "/sbin"], &["/lib", "/lib64"]),
-            Worker::Builtin("bash") => (builtin::BINARIES, builtin::LIBRARIES),
+            Worker::Builtin(name) if name == "bash" || name == "bash-session" => {
+                (builtin::BINARIES, builtin::LIBRARIES)
+            }
             Worker::Builtin(_) => (&[], builtin::LIBRARIES),
         };
         for system_path in binaries.iter().chain(libraries) {
@@ -272,7 +382,7 @@ impl SandboxedPythonExecutor {
             files.push(file);
         }
         command.arg("--chdir").arg(&paths.working_dir);
-        match worker {
+        let builtin = match worker {
             Worker::Python => {
                 command
                     .args([
@@ -287,10 +397,19 @@ impl SandboxedPythonExecutor {
                     .arg(&paths.python_executable)
                     .arg("-m")
                     .arg(&self.config.worker_module);
+                false
             }
-            Worker::Builtin(name) => files.push(builtin::configure(&mut command, name, policy)?),
-        }
+            Worker::Builtin(name) => {
+                files.push(builtin::configure(&mut command, name, policy)?);
+                true
+            }
+        };
 
+        let cgroup = create_cgroup(self.config.cgroup_v2, policy)?;
+        let cgroup_fd = cgroup
+            .as_ref()
+            .map(|(_, file)| file.as_raw_fd())
+            .unwrap_or(-1);
         // Only the child inherits these pinned descriptors. Keep them alive until spawn.
         unsafe {
             command.pre_exec(move || {
@@ -299,12 +418,33 @@ impl SandboxedPythonExecutor {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
+                if cgroup_fd >= 0 {
+                    let mut buffer = [0_u8; 24];
+                    let mut value = libc::getpid() as u32;
+                    let mut index = buffer.len();
+                    loop {
+                        index -= 1;
+                        buffer[index] = b'0' + (value % 10) as u8;
+                        value /= 10;
+                        if value == 0 {
+                            break;
+                        }
+                    }
+                    let written = libc::write(
+                        cgroup_fd,
+                        buffer[index..].as_ptr() as *const libc::c_void,
+                        buffer.len() - index,
+                    );
+                    if written != (buffer.len() - index) as isize {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 Ok(())
             });
         }
 
         let spawn_started = std::time::Instant::now();
-        let child = command
+        let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -315,27 +455,72 @@ impl SandboxedPythonExecutor {
             "bwrap spawned"
         );
         drop(command);
-        let mut group = ProcessGroup(child);
-        let child = &mut group.0;
-        let mut stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let limit = policy.output_limit_bytes.min(MAX_RESULT_BYTES);
+        let pidfd = child.id().and_then(pidfd_open);
+        let cgroup_dir = cgroup.map(|(dir, file)| {
+            drop(file);
+            dir
+        });
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let mut output_limit = policy.output_limit_bytes.min(MAX_RESULT_BYTES);
+        if let Worker::Builtin(name) = worker
+            && name == "read_file"
+        {
+            output_limit = output_limit.saturating_add(64);
+        }
+        Ok(PreparedSandbox {
+            child,
+            stdin,
+            stdout,
+            stderr,
+            output_limit,
+            stderr_limit: MAX_STDERR_BYTES + usize::from(builtin),
+            created: std::time::Instant::now(),
+            armed: true,
+            pidfd,
+            cgroup_dir,
+            mark_truncated: matches!(worker, Worker::Builtin(_)),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn complete_sandbox(
+        &self,
+        prepared: &mut PreparedSandbox,
+        input: &[u8],
+        cancellation: CancellationToken,
+    ) -> Result<Output, SandboxError> {
+        let mut stdin = prepared
+            .stdin
+            .take()
+            .ok_or_else(|| SandboxError::Setup("worker stdin was unavailable".into()))?;
+        let stdout = prepared
+            .stdout
+            .take()
+            .ok_or_else(|| SandboxError::Setup("worker stdout was unavailable".into()))?;
+        let stderr = prepared
+            .stderr
+            .take()
+            .ok_or_else(|| SandboxError::Setup("worker stderr was unavailable".into()))?;
+        let limit = prepared.output_limit;
+        let stderr_limit = prepared.stderr_limit;
+        let mark_truncated = prepared.mark_truncated;
+        let child = &mut prepared.child;
         let (write_result, stdout, stderr, status) = tokio::select! {
             _ = cancellation.cancelled() => return Err(SandboxError::Cancelled),
             result = async {
                 tokio::join!(
                     async move { stdin.write_all(input).await },
-                    read_limited(stdout, limit),
-                    read_limited(stderr, MAX_STDERR_BYTES + usize::from(matches!(worker, Worker::Builtin(_)))),
+                    read_limited(stdout, limit, mark_truncated),
+                    read_limited(stderr, stderr_limit, mark_truncated),
                     child.wait(),
                 )
             } => result,
         };
-        tracing::debug!(
-            duration_ms = spawn_started.elapsed().as_millis() as u64,
-            "sandbox worker round trip finished"
-        );
+        if status.is_ok() {
+            prepared.armed = false;
+        }
         Ok(Output {
             status: status.map_err(|_| SandboxError::Worker("failed waiting for worker".into()))?,
             stdout: stdout?,
@@ -343,12 +528,96 @@ impl SandboxedPythonExecutor {
             write_result,
         })
     }
+
+    #[cfg(target_os = "linux")]
+    async fn spawn_session(
+        &self,
+        policy: &SandboxPolicy,
+        paths: &ResolvedPaths,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedSandbox, SandboxError> {
+        self.prepare_sandbox(
+            policy,
+            paths,
+            &Worker::Builtin("bash-session".into()),
+            cancellation,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn replenish_pool(
+        &self,
+        policy: &SandboxPolicy,
+        paths: &ResolvedPaths,
+        worker: &Worker,
+        key: String,
+    ) {
+        let size = self.config.warm_pool_size;
+        let current = self.pool.lock().await.get(&key).map_or(0, Vec::len);
+        let needed = size.saturating_sub(current);
+        let mut created = Vec::new();
+        for _ in 0..needed {
+            match self
+                .prepare_sandbox(policy, paths, worker, CancellationToken::new())
+                .await
+            {
+                Ok(prepared) => created.push(prepared),
+                Err(_) => break,
+            }
+        }
+        if created.is_empty() {
+            return;
+        }
+        let mut pool = self.pool.lock().await;
+        let entry = pool.entry(key).or_default();
+        while entry.len() < size {
+            let Some(prepared) = created.pop() else {
+                break;
+            };
+            entry.push(prepared);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-enum Worker<'a> {
+#[derive(Clone)]
+enum Worker {
     Python,
-    Builtin(&'a str),
+    Builtin(String),
+}
+
+#[cfg(target_os = "linux")]
+fn pool_key(
+    config: &SandboxConfig,
+    policy: &SandboxPolicy,
+    paths: &ResolvedPaths,
+    worker: &Worker,
+) -> String {
+    let mut key = serde_json::to_string(policy).unwrap_or_default();
+    for (root, writable) in &paths.mounts {
+        key.push('|');
+        key.push_str(&root.path.to_string_lossy());
+        key.push(':');
+        key.push(char::from(b'0' + u8::from(*writable)));
+    }
+    key.push('|');
+    key.push_str(&paths.working_dir.to_string_lossy());
+    key.push('|');
+    key.push_str(&paths.python_path.join(":"));
+    key.push('|');
+    key.push_str(&paths.python_executable.to_string_lossy());
+    key.push('|');
+    key.push_str(&config.worker_module);
+    key.push('|');
+    match worker {
+        Worker::Python => key.push_str("python"),
+        Worker::Builtin(name) => {
+            key.push_str("builtin:");
+            key.push_str(name);
+        }
+    }
+    key
 }
 
 #[cfg(target_os = "linux")]
@@ -360,16 +629,43 @@ struct Output {
 }
 
 #[cfg(target_os = "linux")]
-struct ProcessGroup(tokio::process::Child);
+struct PreparedSandbox {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    output_limit: usize,
+    stderr_limit: usize,
+    created: std::time::Instant,
+    armed: bool,
+    pidfd: Option<std::os::fd::OwnedFd>,
+    cgroup_dir: Option<PathBuf>,
+    mark_truncated: bool,
+}
 
 #[cfg(target_os = "linux")]
-impl Drop for ProcessGroup {
+impl Drop for PreparedSandbox {
     fn drop(&mut self) {
-        // Scheduler timeout drops the future. The PID namespace also covers new sessions.
-        if let Some(pid) = self.0.id() {
-            unsafe {
-                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        if self.armed {
+            if let Some(pidfd) = &self.pidfd {
+                use std::os::fd::AsRawFd;
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        pidfd.as_raw_fd(),
+                        libc::SIGKILL,
+                        0usize,
+                        0usize,
+                    );
+                }
+            } else if let Some(pid) = self.child.id() {
+                unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                }
             }
+        }
+        if let Some(dir) = &self.cgroup_dir {
+            let _ = std::fs::remove_dir(dir);
         }
     }
 }
@@ -475,6 +771,7 @@ struct WorkerResponse {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 struct ResolvedPaths {
     python_executable: PathBuf,
     mounts: Vec<(CanonicalRoot, bool)>,
@@ -495,6 +792,7 @@ fn resolve_paths(
     config: &SandboxConfig,
     tool: &PythonToolSpec,
 ) -> Result<ResolvedPaths, SandboxError> {
+    validate_interpreter(&config.python_executable, &config.python_roots)?;
     let python_executable = config
         .python_executable
         .canonicalize()
@@ -680,6 +978,7 @@ fn is_forbidden_root(path: &Path) -> bool {
         || path == Path::new("/run")
 }
 
+#[cfg(target_os = "linux")]
 fn validate_interpreter(executable: &Path, roots: &[PathBuf]) -> Result<(), SandboxError> {
     if !executable.is_absolute() || !executable.is_file() {
         return Err(SandboxError::InvalidPolicy(
@@ -716,7 +1015,11 @@ async fn probe_bwrap(path: &Path) -> Result<(), SandboxError> {
         return Err(SandboxError::BubblewrapUnavailable);
     }
     let help = String::from_utf8_lossy(&help.stdout);
-    if !help.contains("--ro-bind-fd") || !help.contains("--bind-fd") || !help.contains("--seccomp")
+    if !help.contains("--ro-bind-fd")
+        || !help.contains("--bind-fd")
+        || !help.contains("--seccomp")
+        || !help.contains("--perms")
+        || !help.contains("--ro-bind-data")
     {
         return Err(SandboxError::BubblewrapTooOld);
     }
@@ -836,23 +1139,64 @@ fn seccomp_file(program: &[seccompiler::sock_filter]) -> Result<std::fs::File, S
 async fn read_limited<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
+    mark_truncated: bool,
 ) -> Result<(Vec<u8>, bool), SandboxError> {
-    let mut output = Vec::with_capacity(limit.min(64 * 1024));
-    let mut scratch = [0_u8; 8192];
+    use std::collections::VecDeque;
+
+    let head_cap = limit / 2;
+    let tail_cap = limit.saturating_sub(head_cap);
+    let mut head = Vec::with_capacity(head_cap.min(64 * 1024));
+    let mut tail: VecDeque<u8> = VecDeque::with_capacity(tail_cap.min(64 * 1024));
+    let mut total = 0_usize;
     let mut exceeded = false;
+    let mut scratch = [0_u8; 8192];
     loop {
-        match reader.read(&mut scratch).await {
-            Ok(0) => break,
-            Err(_) => return Err(SandboxError::InvalidResult),
-            Ok(count) => {
-                let remaining = limit.saturating_sub(output.len());
-                let keep = remaining.min(count);
-                output.extend_from_slice(&scratch[..keep]);
-                exceeded |= keep < count;
+        let count = reader
+            .read(&mut scratch)
+            .await
+            .map_err(|_| SandboxError::InvalidResult)?;
+        if count == 0 {
+            break;
+        }
+        total = total.saturating_add(count);
+        if total > limit {
+            exceeded = true;
+        }
+        let head_room = head_cap.saturating_sub(head.len());
+        let head_take = head_room.min(count);
+        head.extend_from_slice(&scratch[..head_take]);
+        if tail_cap > 0 && head_take < count {
+            tail.extend(&scratch[head_take..count]);
+            while tail.len() > tail_cap {
+                tail.pop_front();
             }
         }
     }
-    Ok((output, exceeded))
+    if !exceeded {
+        let mut data = head;
+        data.extend(tail);
+        return Ok((data, false));
+    }
+    if !mark_truncated {
+        let mut data = head;
+        data.extend(tail);
+        return Ok((data, true));
+    }
+    let omitted = total.saturating_sub(head.len() + tail.len());
+    let marker = format!("\n...[{} bytes truncated]...\n", omitted);
+    let marker_bytes = marker.as_bytes();
+    if marker_bytes.len() >= limit {
+        return Ok((Vec::new(), true));
+    }
+    let available = limit - marker_bytes.len();
+    let head_keep = (available / 2).min(head.len());
+    let tail_keep = (available - head_keep).min(tail.len());
+    let mut data = Vec::with_capacity(head_keep + marker_bytes.len() + tail_keep);
+    data.extend_from_slice(&head[..head_keep]);
+    data.extend_from_slice(marker_bytes);
+    let start = tail.len() - tail_keep;
+    data.extend(tail.iter().skip(start));
+    Ok((data, true))
 }
 
 #[cfg(all(test, target_os = "linux"))]

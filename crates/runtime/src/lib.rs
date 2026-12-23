@@ -8,7 +8,7 @@ use pyo3::{
 use r_runtime_core::{AgentRuntime, RunCheckpoint};
 use r_runtime_mcp::{McpClient, McpServer};
 use r_runtime_model::{
-    DeepSeekProvider, FallbackModelProvider, FallbackTarget, ModelProvider, OpenAIProvider,
+    DeepSeekProvider, FallbackModelProvider, FallbackTarget, Message, ModelProvider, OpenAIProvider,
 };
 use r_runtime_protocol::{PythonToolSpec, RuntimeConfig, RuntimeEvent};
 use r_runtime_sandbox::{BuiltinSource, SandboxConfig, SandboxedPythonExecutor};
@@ -41,18 +41,66 @@ enum Provider {
     Fallback(Vec<(String, String)>),
 }
 
-fn native_provider(name: &str, model: &str) -> PyResult<Arc<dyn ModelProvider>> {
+fn native_provider(
+    name: &str,
+    model: &str,
+    include_usage: bool,
+) -> PyResult<Arc<dyn ModelProvider>> {
     validate_model(model).map_err(PyValueError::new_err)?;
     match name {
         "openai" => Ok(Arc::new(
             OpenAIProvider::from_env(model)
-                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?
+                .with_include_usage(include_usage),
         )),
         "deepseek" => Ok(Arc::new(
-            DeepSeekProvider::from_env().map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
+            DeepSeekProvider::from_env()
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?
+                .with_include_usage(include_usage),
         )),
         _ => Err(PyValueError::new_err("invalid provider")),
     }
+}
+
+fn redacted_event(event: &RuntimeEvent) -> serde_json::Value {
+    let Ok(mut value) = serde_json::to_value(event) else {
+        return serde_json::Value::Null;
+    };
+    if let Some(object) = value.as_object_mut() {
+        for key in ["messages", "arguments", "output"] {
+            object.remove(key);
+        }
+        if let Some(serde_json::Value::String(text)) = object.remove("text") {
+            object.insert("text_chars".into(), text.chars().count().into());
+        }
+        if let Some(serde_json::Value::String(message)) = object.remove("message") {
+            object.insert("message_chars".into(), message.chars().count().into());
+        }
+        if let Some(serde_json::Value::String(reason)) = object.remove("reason") {
+            object.insert("reason_chars".into(), reason.chars().count().into());
+        }
+        if let Some(serde_json::Value::Object(error)) = object.get_mut("error")
+            && let Some(serde_json::Value::String(message)) = error.remove("message")
+        {
+            error.insert("message_chars".into(), message.chars().count().into());
+        }
+    }
+    value
+}
+
+fn record_event(path: &std::path::Path, event: &RuntimeEvent) {
+    use std::io::Write;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let Ok(line) = serde_json::to_string(&redacted_event(event)) else {
+        return;
+    };
+    let _ = writeln!(file, "{line}");
 }
 
 #[pyclass(name = "NativeRuntime", module = "r_runtime._native")]
@@ -61,12 +109,20 @@ struct PyNativeRuntime {
     scheduler: ToolScheduler,
     config: RuntimeConfig,
     hosts: Vec<Arc<host::HostTool>>,
+    tool_hooks: Option<Py<PyAny>>,
     host_slots: Arc<Semaphore>,
     executor: Arc<SandboxedPythonExecutor>,
+    builtin: Option<Arc<BuiltinSource>>,
+    event_log: Option<std::path::PathBuf>,
 }
 
 impl PyNativeRuntime {
-    fn for_run(&self, locals: &pyo3_async_runtimes::TaskLocals) -> AgentRuntime {
+    fn for_run(
+        &self,
+        py: Python<'_>,
+        locals: &pyo3_async_runtimes::TaskLocals,
+        system_prompt: Option<String>,
+    ) -> AgentRuntime {
         let mut scheduler = self.scheduler.clone();
         for host in &self.hosts {
             scheduler.add_source(Arc::new(host::HostSource {
@@ -75,7 +131,17 @@ impl PyNativeRuntime {
                 slots: self.host_slots.clone(),
             }));
         }
-        AgentRuntime::new(self.provider.clone(), scheduler, self.config.clone())
+        if let Some(callbacks) = &self.tool_hooks {
+            scheduler.set_hooks(Arc::new(host::ToolHooks::new(
+                callbacks.clone_ref(py),
+                locals.clone(),
+            )));
+        }
+        let mut config = self.config.clone();
+        if system_prompt.is_some() {
+            config.system_prompt = system_prompt;
+        }
+        AgentRuntime::new(self.provider.clone(), scheduler, config)
     }
 }
 
@@ -83,7 +149,7 @@ impl PyNativeRuntime {
 impl PyNativeRuntime {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider=Provider::Single("deepseek".into()), *, mcp_servers_json="[]", host_tools=None, builtin_tools=None, builtin_sandbox_json="{}"))]
+    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider=Provider::Single("deepseek".into()), *, mcp_servers_json="[]", host_tools=None, builtin_tools=None, builtin_sandbox_json="{}", warm_pool=0, warm_pool_idle_ms=30000, bash_session_names=None, bash_session_idle_ms=300000, cgroup_v2=false, event_log=None, include_usage=false, tool_hooks=None))]
     fn new(
         config_json: &str,
         tools_json: &str,
@@ -95,6 +161,14 @@ impl PyNativeRuntime {
         host_tools: Option<Vec<host::Registration>>,
         builtin_tools: Option<Vec<String>>,
         builtin_sandbox_json: &str,
+        warm_pool: usize,
+        warm_pool_idle_ms: u64,
+        bash_session_names: Option<Vec<String>>,
+        bash_session_idle_ms: u64,
+        cgroup_v2: bool,
+        event_log: Option<String>,
+        include_usage: bool,
+        tool_hooks: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         init_tracing();
         let config: RuntimeConfig = serde_json::from_str(config_json)
@@ -108,12 +182,12 @@ impl PyNativeRuntime {
             (Some(adapter), Provider::Single(name)) if name == "deepseek" => {
                 Arc::new(python_provider::PythonModelProvider::new(adapter))
             }
-            (None, Provider::Single(name)) => native_provider(&name, &config.model)?,
+            (None, Provider::Single(name)) => native_provider(&name, &config.model, include_usage)?,
             (None, Provider::Fallback(entries)) => {
                 let mut targets = Vec::with_capacity(entries.len());
                 for (name, model) in entries {
                     targets.push(FallbackTarget {
-                        provider: native_provider(&name, &model)?,
+                        provider: native_provider(&name, &model, include_usage)?,
                         name,
                         model,
                     });
@@ -131,18 +205,32 @@ impl PyNativeRuntime {
         };
         let registry =
             ToolRegistry::new(tools).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let mut sandbox_config = SandboxConfig::new(python_executable, python_roots);
+        sandbox_config.warm_pool_size = warm_pool;
+        sandbox_config.warm_pool_idle_ms = warm_pool_idle_ms;
+        sandbox_config.cgroup_v2 = cgroup_v2;
         let executor = Arc::new(
-            SandboxedPythonExecutor::new(SandboxConfig::new(python_executable, python_roots))
+            SandboxedPythonExecutor::new(sandbox_config)
                 .map_err(|err| PyRuntimeError::new_err(err.to_string()))?,
         );
         let mut scheduler = ToolScheduler::new(registry, executor.clone(), config.max_concurrency)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let mut builtin = None;
         if let Some(names) = builtin_tools {
             let policy = serde_json::from_str(builtin_sandbox_json)
                 .map_err(|_| PyValueError::new_err("invalid builtin sandbox policy"))?;
-            let source = BuiltinSource::new(executor.clone(), names, policy)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            scheduler.add_source(Arc::new(source));
+            let source = Arc::new(
+                BuiltinSource::new_with_sessions(
+                    executor.clone(),
+                    names,
+                    policy,
+                    bash_session_names.unwrap_or_default(),
+                    bash_session_idle_ms,
+                )
+                .map_err(|err| PyValueError::new_err(err.to_string()))?,
+            );
+            scheduler.add_source(source.clone());
+            builtin = Some(source);
         }
         let servers: Vec<McpServer> = serde_json::from_str(mcp_servers_json)
             .map_err(|_| PyValueError::new_err("invalid MCP configuration"))?;
@@ -164,9 +252,26 @@ impl PyNativeRuntime {
             provider,
             scheduler,
             hosts,
+            tool_hooks,
             host_slots: Arc::new(Semaphore::new(config.max_concurrency)),
             config,
             executor,
+            builtin,
+            event_log: event_log.map(std::path::PathBuf::from),
+        })
+    }
+
+    fn close_bash_session<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let builtin = self.builtin.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(match builtin {
+                Some(builtin) => builtin.close_bash_session(&name).await,
+                None => false,
+            })
         })
     }
 
@@ -180,21 +285,35 @@ impl PyNativeRuntime {
         })
     }
 
-    #[pyo3(signature = (prompt=None, *, resume_from=None))]
+    #[pyo3(signature = (prompt=None, *, resume_from=None, messages_json="[]", system_prompt=None))]
     fn run<'py>(
         &self,
         py: Python<'py>,
         prompt: Option<String>,
         resume_from: Option<String>,
+        messages_json: &str,
+        system_prompt: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
-        let runtime = self.for_run(&locals);
+        let messages = parse_history(messages_json)?;
+        let runtime = self.for_run(py, &locals, system_prompt);
+        let event_log = self.event_log.clone();
         pyo3_async_runtimes::tokio::future_into_py_with_locals(py, locals, async move {
             let (sender, mut receiver) = mpsc::channel::<RuntimeEvent>(32);
-            let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+            let drain = tokio::spawn(async move {
+                while let Some(event) = receiver.recv().await {
+                    if let Some(path) = &event_log {
+                        record_event(path, &event);
+                    }
+                }
+            });
             let cancellation = CancellationToken::new();
             let result = match (prompt, resume_from) {
-                (Some(prompt), None) => runtime.run(prompt, cancellation, sender).await,
+                (Some(prompt), None) => {
+                    runtime
+                        .run_with_history(prompt, messages, cancellation, sender)
+                        .await
+                }
                 (None, Some(json)) => {
                     let checkpoint: RunCheckpoint = serde_json::from_str(&json)
                         .map_err(|_| PyValueError::new_err("invalid run checkpoint JSON"))?;
@@ -223,17 +342,27 @@ impl PyNativeRuntime {
         })
     }
 
-    fn stream(&self, py: Python<'_>, prompt: String) -> PyResult<Py<PyRunStream>> {
+    #[pyo3(signature = (prompt, *, messages_json="[]", system_prompt=None))]
+    fn stream(
+        &self,
+        py: Python<'_>,
+        prompt: String,
+        messages_json: &str,
+        system_prompt: Option<String>,
+    ) -> PyResult<Py<PyRunStream>> {
         let (sender, receiver) = mpsc::channel::<RuntimeEvent>(32);
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
         // A spawned stream needs the caller's asyncio loop for Python adapters.
         let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
-        let runtime = self.for_run(&locals);
+        let messages = parse_history(messages_json)?;
+        let runtime = self.for_run(py, &locals, system_prompt);
         pyo3_async_runtimes::tokio::get_runtime().spawn(pyo3_async_runtimes::tokio::scope(
             locals,
             async move {
-                let _ = runtime.run(prompt, task_cancellation, sender).await;
+                let _ = runtime
+                    .run_with_history(prompt, messages, task_cancellation, sender)
+                    .await;
             },
         ));
         Py::new(
@@ -241,9 +370,14 @@ impl PyNativeRuntime {
             PyRunStream {
                 receiver: Arc::new(Mutex::new(receiver)),
                 cancellation,
+                event_log: self.event_log.clone(),
             },
         )
     }
+}
+
+fn parse_history(json: &str) -> PyResult<Vec<Message>> {
+    serde_json::from_str(json).map_err(|_| PyValueError::new_err("invalid messages"))
 }
 
 fn validate_model(model: &str) -> Result<(), String> {
@@ -289,6 +423,7 @@ fn validate_config(config: &RuntimeConfig) -> Result<(), String> {
 struct PyRunStream {
     receiver: Arc<Mutex<mpsc::Receiver<RuntimeEvent>>>,
     cancellation: CancellationToken,
+    event_log: Option<std::path::PathBuf>,
 }
 
 #[pymethods]
@@ -299,11 +434,17 @@ impl PyRunStream {
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let receiver = Arc::clone(&self.receiver);
+        let event_log = self.event_log.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut receiver = receiver.lock().await;
             match receiver.recv().await {
-                Some(event) => serde_json::to_string(&event)
-                    .map_err(|err| PyRuntimeError::new_err(err.to_string())),
+                Some(event) => {
+                    if let Some(path) = &event_log {
+                        record_event(path, &event);
+                    }
+                    serde_json::to_string(&event)
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+                }
                 None => Err(PyStopAsyncIteration::new_err(())),
             }
         })

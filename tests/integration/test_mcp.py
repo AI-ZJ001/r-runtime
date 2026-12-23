@@ -35,6 +35,25 @@ class LocalModel:
 
 
 class McpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_approval_covers_mcp_and_sandboxed_python(self):
+        seen = []
+
+        async def approve(call):
+            seen.append(call["name"])
+            return "not permitted"
+
+        with tempfile.TemporaryDirectory() as directory:
+            python = PythonTool(name="local_fn", import_path="example:run", description="answer",
+                                input_schema={"type": "object"}, import_roots=(directory,))
+            runtime = Runtime(
+                model=LocalModel((ECHO, "change"), ("local_fn", None)), tools=[python],
+                mcp_servers=[server()], before_tool_call=approve,
+            )
+            result = await runtime.run("test")
+        self.assertEqual(seen, [ECHO, "local_fn"])
+        self.assertEqual([item["error"]["code"] for item in json.loads(result.text)],
+                         ["tool_denied", "tool_denied"])
+
     async def test_mixed_batch_frozen_until_next_turn(self):
         model = LocalModel((ECHO, "change"), ("local_fn", None), (ECHO, "again"))
         with tempfile.TemporaryDirectory() as directory:

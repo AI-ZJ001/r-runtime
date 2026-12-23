@@ -111,27 +111,112 @@ impl ToolSource for HostSource {
             .await
             .map_err(|_| failed(name))?;
         let arguments_json = arguments.to_string();
-        let (mut guard, result) = Python::attach(|py| -> PyResult<_> {
+        let result = invoke(&self.locals, |py| {
             let invocation = self.host.start.bind(py).call0()?;
             let slot = Py::new(py, HostSlot { _permit: permit })?;
             let coroutine = invocation.call_method1("run", (arguments_json, slot))?;
-            let future = pyo3_async_runtimes::into_future_with_locals(&self.locals, coroutine)?;
-            Ok((
-                PendingCall {
-                    locals: self.locals.clone(),
-                    invocation: Some(invocation.unbind()),
-                },
-                future,
-            ))
+            Ok((invocation, coroutine))
         })
-        .map_err(|_| failed(name))?;
-
-        let result = result.await;
-        guard.invocation = None;
+        .await;
         let (status, encoded): (String, String) = result
             .and_then(|result| Python::attach(|py| result.extract(py)))
             .map_err(|_| failed(name))?;
         decode(name, &status, &encoded, self.host.limit)
+    }
+}
+
+async fn invoke(
+    locals: &TaskLocals,
+    start: impl for<'py> FnOnce(Python<'py>) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+) -> PyResult<Py<PyAny>> {
+    let (mut guard, result) = Python::attach(|py| -> PyResult<_> {
+        let (invocation, coroutine) = start(py)?;
+        let future = pyo3_async_runtimes::into_future_with_locals(locals, coroutine)?;
+        Ok((
+            PendingCall {
+                locals: locals.clone(),
+                invocation: Some(invocation.unbind()),
+            },
+            future,
+        ))
+    })?;
+    let result = result.await;
+    guard.invocation = None;
+    result
+}
+
+pub struct ToolHooks {
+    callbacks: Py<PyAny>,
+    locals: TaskLocals,
+}
+
+impl ToolHooks {
+    pub fn new(callbacks: Py<PyAny>, locals: TaskLocals) -> Self {
+        Self { callbacks, locals }
+    }
+
+    async fn run(
+        &self,
+        call: &ToolCall,
+        arguments: &Value,
+        finished: Option<(&Result<Value, ToolError>, u64)>,
+    ) -> PyResult<Option<String>> {
+        let invocation = Python::attach(|py| {
+            self.callbacks
+                .call_method1(py, "start", (finished.is_some(),))
+        })?;
+        if Python::attach(|py| invocation.is_none(py)) {
+            return Ok(None);
+        }
+
+        let mut data = serde_json::json!({
+            "tool_call_id": call.id, "name": call.name, "arguments": arguments,
+        });
+        if let Some((result, duration_ms)) = finished {
+            data["duration_ms"] = duration_ms.into();
+            data["output"] = result.as_ref().ok().cloned().unwrap_or(Value::Null);
+            data["error"] = serde_json::json!(result.as_ref().err().map(ToolError::failure));
+        }
+        let encoded = data.to_string();
+        let result = invoke(&self.locals, |py| {
+            let invocation = invocation.into_bound(py);
+            let coroutine = invocation.call_method1("run", (encoded,))?;
+            Ok((invocation, coroutine))
+        })
+        .await?;
+        Python::attach(|py| result.extract(py))
+    }
+}
+
+#[async_trait::async_trait]
+impl r_runtime_tools::ToolHooks for ToolHooks {
+    async fn before(&self, call: &ToolCall, arguments: &Value) -> Result<(), ToolError> {
+        match self.run(call, arguments, None).await {
+            Ok(None) => Ok(()),
+            denial => Err(ToolError::Denied {
+                tool: call.name.clone(),
+                reason: denial
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "approval failed".into()),
+            }),
+        }
+    }
+
+    async fn after(
+        &self,
+        call: &ToolCall,
+        arguments: &Value,
+        result: &Result<Value, ToolError>,
+        duration_ms: u64,
+    ) {
+        if !matches!(
+            self.run(call, arguments, Some((result, duration_ms))).await,
+            Ok(None)
+        ) {
+            // The tool may already have committed side effects. Do not invite a retry.
+            tracing::warn!("after_tool_call callback failed");
+        }
     }
 }
 

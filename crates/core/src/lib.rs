@@ -7,7 +7,7 @@ use r_runtime_model::{
     ToolCall, ToolDefinition,
 };
 use r_runtime_protocol::ModelTokenUsage;
-use r_runtime_protocol::{RunResult, RuntimeConfig, RuntimeEvent, ToolFailure};
+use r_runtime_protocol::{RunResult, RuntimeConfig, RuntimeEvent};
 use r_runtime_tools::{ToolCatalog, ToolError, ToolScheduler};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -27,39 +27,50 @@ pub struct RunCheckpoint {
     pub turns: u32,
     pub tool_calls: u32,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ModelTokenUsage>,
+}
+
+fn add_usage(total: &mut Option<ModelTokenUsage>, reported: Option<r_runtime_model::TokenUsage>) {
+    if let Some(usage) = reported {
+        let total = total.get_or_insert_with(ModelTokenUsage::default);
+        total.prompt_tokens = total.prompt_tokens.saturating_add(usage.prompt_tokens);
+        total.completion_tokens = total
+            .completion_tokens
+            .saturating_add(usage.completion_tokens);
+        total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
+    }
 }
 
 impl RunCheckpoint {
     fn conversation_bytes(&self) -> usize {
-        self.text.len() + Self::history_bytes(&self.messages)
+        let current = self
+            .messages
+            .iter()
+            .rposition(|m| m.role == Role::User)
+            .unwrap_or(0);
+        Self::history_bytes(&self.messages[..current], false)
+            + self.text.len()
+            + Self::history_bytes(&self.messages[current..], true)
     }
 
-    fn history_bytes(messages: &[Message]) -> usize {
-        // Tool-calling assistant text is already in the cumulative answer, summaries are separate.
+    fn history_bytes(messages: &[Message], active: bool) -> usize {
+        // Active tool-calling assistant text is already counted in the cumulative answer.
         messages
             .iter()
-            .filter(|m| m.tool_calls.is_empty())
+            .filter(|m| !active || m.tool_calls.is_empty())
             .filter_map(|m| m.content.as_ref())
             .map(String::len)
             .sum()
     }
 
     fn validate(&self) -> Result<(), ModelError> {
-        let invalid = || ModelError::Protocol("invalid run checkpoint".into());
-        let mut history = self.messages.iter().peekable();
-        if history.peek().is_some_and(|m| m.role == Role::System) {
-            history.next();
-        }
-        if history.next().is_none_or(|m| m.role != Role::User) {
-            return Err(invalid());
-        }
-        let summarized = history.peek().is_some_and(|m| context::is_summary(m));
-        if summarized {
-            history.next();
-        }
-        if history.peek().is_none() && self.turns > 0 {
-            return Err(invalid());
-        }
+        let invalid = || ModelError::Protocol("invalid run checkpoint or message history".into());
+        let current = self
+            .messages
+            .iter()
+            .rposition(|m| m.role == Role::User)
+            .ok_or_else(invalid)?;
         for message in &self.messages {
             let valid = match message.role {
                 Role::Assistant => message.tool_call_id.is_none(),
@@ -84,28 +95,63 @@ impl RunCheckpoint {
         if self.conversation_bytes() > 16 * 1024 * 1024 {
             return Err(ModelError::Protocol("run context exceeds 16 MiB".into()));
         }
-        // Only the final assistant batch can be pending. Earlier ones must be complete.
+        let start = usize::from(self.messages[0].role == Role::System);
         let mut turns = self.turns;
         let mut calls = self.tool_calls;
         let mut text = self.text.as_str();
-        while let Some(assistant) = history.next() {
-            if assistant.role != Role::Assistant || assistant.tool_calls.is_empty() {
+        let mut exchanges = self.messages[start..]
+            .chunk_by(|_, next| next.role != Role::User)
+            .peekable();
+        while let Some(exchange) = exchanges.next() {
+            if exchange[0].role != Role::User {
                 return Err(invalid());
             }
-            turns = turns.checked_sub(1).ok_or_else(invalid)?;
-            if history.peek().is_none() {
-                break;
-            }
-            for call in &assistant.tool_calls {
-                let result = history.next().ok_or_else(invalid)?;
-                if result.tool_call_id.as_ref() != Some(&call.id) {
+            // Prior prompts must end in an answer and never consume the active run's budgets.
+            let active = exchanges.peek().is_none();
+            let mut history = &exchange[1..];
+            if !active {
+                let (answer, rest) = history.split_last().ok_or_else(invalid)?;
+                if answer.role != Role::Assistant
+                    || !answer.tool_calls.is_empty()
+                    || answer.content.is_none()
+                {
                     return Err(invalid());
                 }
-                calls = calls.checked_sub(1).ok_or_else(invalid)?;
+                history = rest;
+            }
+            let summarized = history.first().is_some_and(context::is_summary);
+            if summarized {
+                history = &history[1..];
+            }
+            if history.is_empty() && (summarized || (active && self.turns > 0)) {
+                return Err(invalid());
+            }
+            let mut history = history.iter().peekable();
+            while let Some(assistant) = history.next() {
+                if assistant.role != Role::Assistant || assistant.tool_calls.is_empty() {
+                    return Err(invalid());
+                }
+                if active {
+                    turns = turns.checked_sub(1).ok_or_else(invalid)?;
+                    if history.peek().is_none() {
+                        break;
+                    }
+                }
+                for call in &assistant.tool_calls {
+                    let result = history.next().ok_or_else(invalid)?;
+                    if result.tool_call_id.as_ref() != Some(&call.id) {
+                        return Err(invalid());
+                    }
+                    if active {
+                        calls = calls.checked_sub(1).ok_or_else(invalid)?;
+                    }
+                }
+            }
+            if active && summarized && turns == 0 {
+                return Err(invalid());
             }
         }
-        for assistant in self
-            .messages
+        for assistant in self.messages[current..]
             .iter()
             .rev()
             .filter(|m| !m.tool_calls.is_empty())
@@ -114,7 +160,7 @@ impl RunCheckpoint {
                 .strip_suffix(assistant.content.as_deref().unwrap_or_default())
                 .ok_or_else(invalid)?;
         }
-        if turns > calls || (turns == 0 && (summarized || calls != 0 || !text.is_empty())) {
+        if turns > calls || (turns == 0 && (calls != 0 || !text.is_empty())) {
             return Err(invalid());
         }
         Ok(())
@@ -184,13 +230,30 @@ impl AgentRuntime {
         cancellation: CancellationToken,
         events: mpsc::Sender<RuntimeEvent>,
     ) -> Result<RunResult, RuntimeError> {
-        let mut messages = Vec::new();
-        if let Some(system) = self.config.system_prompt.as_deref() {
-            messages.push(Message::system(system));
+        self.run_with_history(prompt, Vec::new(), cancellation, events)
+            .await
+    }
+
+    pub async fn run_with_history(
+        &self,
+        prompt: String,
+        mut messages: Vec<Message>,
+        cancellation: CancellationToken,
+        events: mpsc::Sender<RuntimeEvent>,
+    ) -> Result<RunResult, RuntimeError> {
+        // A previous turn's dynamic system prompt must never override this run's.
+        let has_system = messages.first().is_some_and(|m| m.role == Role::System);
+        if !has_system || messages.get(1).is_none_or(|m| m.role == Role::User) {
+            messages.splice(
+                ..usize::from(has_system),
+                self.config.system_prompt.iter().map(Message::system),
+            );
         }
+
         messages.push(Message::user(prompt));
         self.resume(
             RunCheckpoint {
+                usage: None,
                 messages,
                 turns: 0,
                 tool_calls: 0,
@@ -279,11 +342,10 @@ impl AgentRuntime {
                 continue;
             }
             let tools = snapshot.model_definitions();
-            let tool_tokens = serde_json::to_string(&tools)
-                .map_err(|err| ModelError::Protocol(err.to_string()))?
-                .chars()
-                .count()
-                .div_ceil(4);
+            let tool_tokens = context::estimate_text_tokens(
+                &serde_json::to_string(&tools)
+                    .map_err(|err| ModelError::Protocol(err.to_string()))?,
+            );
             let budget = self.config.max_context_tokens.saturating_sub(tool_tokens);
 
             pending_catalog = Some(snapshot);
@@ -309,6 +371,9 @@ impl AgentRuntime {
                 item = stream.next() => item,
             } {
                 match event? {
+                    ModelEvent::ReasoningDelta(text) => {
+                        emit(&events, RuntimeEvent::ReasoningDelta { text }).await?;
+                    }
                     ModelEvent::TextDelta(text) => {
                         if conversation_bytes.saturating_add(text.len()) > 16 * 1024 * 1024 {
                             return Err(r_runtime_model::ModelError::Protocol(
@@ -347,20 +412,31 @@ impl AgentRuntime {
                 },
             )
             .await?;
+            add_usage(&mut state.usage, usage);
             state.turns = turn;
             state.text.push_str(&turn_text);
 
             if tool_calls.is_empty() {
+                state.messages.push(Message::assistant(turn_text));
+                let messages: Vec<_> = state
+                    .messages
+                    .into_iter()
+                    .map(|message| serde_json::json!(message))
+                    .collect();
                 emit(
                     &events,
                     RuntimeEvent::RunCompleted {
                         text: state.text.clone(),
+                        messages: messages.clone(),
+                        usage: state.usage.clone(),
                     },
                 )
                 .await?;
                 return Ok(RunResult {
                     run_id,
                     text: state.text,
+                    messages,
+                    usage: state.usage,
                     turns: turn,
                     tool_calls: state.tool_calls,
                 });
@@ -381,43 +457,20 @@ impl AgentRuntime {
         cancellation: &CancellationToken,
     ) -> Result<(), RuntimeError> {
         let mut conversation_bytes = state.conversation_bytes();
-        for call in &tool_calls {
-            emit(
-                events,
-                RuntimeEvent::ToolStarted {
-                    tool_call_id: call.id.clone(),
-                    name: call.name.clone(),
-                },
-            )
-            .await?;
-        }
-        // Let the scheduler return completed results even if cancellation interrupts the batch.
+        // Stream completions immediately, then commit the batch in model request order.
         let results = self
             .scheduler
-            .execute_snapshot(snapshot, tool_calls, cancellation.child_token())
+            .execute_snapshot_with_events(
+                snapshot,
+                tool_calls,
+                cancellation.child_token(),
+                events.clone(),
+            )
             .await?;
-        for (call, result, duration_ms) in results {
-            let (content, error) = match result {
-                Ok(value) => (value.to_string(), None),
-                Err(error) => {
-                    let (category, code) = match error {
-                        ToolError::WorkerFailedToStart { .. } => {
-                            ("tool_error", "worker_failed_to_start")
-                        }
-                        ToolError::Timeout(_) => ("tool_timeout", "tool_timeout"),
-                        ToolError::Cancelled(_) => ("tool_error", "tool_cancelled"),
-                        _ => ("tool_error", "tool_error"),
-                    };
-                    let failure = ToolFailure {
-                        category: category.into(),
-                        code: code.into(),
-                        message: error.to_string(),
-                    };
-                    (
-                        serde_json::json!({"error": &failure}).to_string(),
-                        Some(failure),
-                    )
-                }
+        for (call, result, _) in results {
+            let content = match result {
+                Ok(value) => value.to_string(),
+                Err(error) => serde_json::json!({"error": error.failure()}).to_string(),
             };
             if conversation_bytes.saturating_add(content.len()) > 16 * 1024 * 1024 {
                 return Err(r_runtime_model::ModelError::Protocol(
@@ -430,16 +483,6 @@ impl AgentRuntime {
             state
                 .messages
                 .push(Message::tool_result(call.id.clone(), content));
-            emit(
-                events,
-                RuntimeEvent::ToolFinished {
-                    tool_call_id: call.id,
-                    name: call.name,
-                    duration_ms,
-                    error,
-                },
-            )
-            .await?;
         }
         Ok(())
     }
@@ -513,7 +556,9 @@ impl AgentRuntime {
         };
         match self.model.open(request(messages), on_failover).await {
             Err(error) if error.is_context_limit() => {
-                messages.drain(context::trim_range(messages, 0));
+                for role in [Role::User, Role::Assistant] {
+                    messages.drain(context::trim_range(messages, 0, role));
+                }
                 self.model.open(request(messages), on_failover).await
             }
             result => result,
@@ -826,6 +871,7 @@ mod tests {
             messages.push(Message::tool_result(id, "a".repeat(1000)));
         }
         RunCheckpoint {
+            usage: None,
             messages,
             turns: 2,
             tool_calls: 2,
@@ -911,6 +957,29 @@ mod tests {
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].messages[1..], requests[0].messages[2..]);
+    }
+
+    #[tokio::test]
+    async fn context_retry_drops_complete_prior_turns_without_replaying_calls() {
+        let provider = queue_provider([
+            Err(ModelError::Protocol("context_length_exceeded".into())),
+            Ok(vec![ModelEvent::TextDelta("done".into()), completed()]),
+        ]);
+        let runtime = AgentRuntime::new(provider.clone(), scheduler(), RuntimeConfig::default());
+        let mut history = two_turns().messages;
+        history.push(Message::assistant("earlier answer"));
+        let (sender, _receiver) = mpsc::channel(16);
+        let result = runtime
+            .run_with_history("new".into(), history, CancellationToken::new(), sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.requests.lock().unwrap()[1].messages,
+            [Message::user("new")]
+        );
+        assert_eq!((result.turns, result.tool_calls), (1, 0));
+        assert_eq!(result.messages.len(), 2);
+        assert_eq!(result.usage.unwrap().total_tokens, 18);
     }
 
     #[tokio::test]
@@ -1397,6 +1466,7 @@ mod tests {
         let cases = vec![
             (
                 RunCheckpoint {
+                    usage: None,
                     messages: vec![Message::user("hi"), Message::user("again")],
                     turns: 0,
                     tool_calls: 0,
@@ -1406,6 +1476,7 @@ mod tests {
             ),
             (
                 RunCheckpoint {
+                    usage: None,
                     messages: vec![assistant.clone(), Message::tool_result("a", "{}")],
                     turns: 1,
                     tool_calls: 1,
@@ -1415,6 +1486,7 @@ mod tests {
             ),
             (
                 RunCheckpoint {
+                    usage: None,
                     messages: vec![
                         Message::user("hi"),
                         assistant.clone(),
@@ -1428,6 +1500,7 @@ mod tests {
             ),
             (
                 RunCheckpoint {
+                    usage: None,
                     messages: vec![
                         Message::user("hi"),
                         Message::assistant_tool_calls(vec![
@@ -1447,6 +1520,7 @@ mod tests {
             ),
             (
                 RunCheckpoint {
+                    usage: None,
                     messages: valid_messages.clone(),
                     turns: 2,
                     tool_calls: 1,
@@ -1456,6 +1530,7 @@ mod tests {
             ),
             (
                 RunCheckpoint {
+                    usage: None,
                     messages: valid_messages.clone(),
                     turns: 0,
                     tool_calls: 1,
@@ -1465,6 +1540,7 @@ mod tests {
             ),
             (
                 RunCheckpoint {
+                    usage: None,
                     messages: valid_messages.clone(),
                     turns: 1,
                     tool_calls: 2,
@@ -1474,6 +1550,7 @@ mod tests {
             ),
             (
                 RunCheckpoint {
+                    usage: None,
                     messages: vec![
                         Message::user("hi"),
                         with_content,
@@ -1487,6 +1564,7 @@ mod tests {
             ),
             (
                 RunCheckpoint {
+                    usage: None,
                     messages: vec![Message::user("x".repeat(1024 * 1024 + 1))],
                     turns: 0,
                     tool_calls: 0,
@@ -1496,6 +1574,7 @@ mod tests {
             ),
             (
                 RunCheckpoint {
+                    usage: None,
                     messages: vec![
                         Message::user("hi"),
                         assistant,

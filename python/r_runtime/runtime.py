@@ -3,13 +3,14 @@ import os
 import builtins
 import sys
 import sysconfig
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import AsyncIterator, Iterable
+from typing import Any, AsyncIterator, Iterable
 
 from .events import RunResult, RuntimeEvent
 from .errors import SandboxError
-from ._bridge import HostBridge, PythonModelBridge
+from ._bridge import HostBridge, PythonModelBridge, ToolHooks
 from .tools import HostTool, PythonTool, SandboxPolicy
 from .mcp import McpServer, _mounts
 
@@ -22,6 +23,25 @@ def _sandbox(policy: SandboxPolicy) -> dict:
     }
 
 
+def _python_roots() -> list[str]:
+    paths = sysconfig.get_paths()
+    python_roots = {
+        str(Path(value).resolve())
+        for key, value in paths.items()
+        if key in {"stdlib", "platstdlib", "purelib", "platlib"} and Path(value).is_dir()
+    }
+    # The interpreter's own shared libraries (e.g. libpython3.so) can live outside
+    # the sysconfig dirs above for non-system installs (uv, pyenv, conda, ...).
+    # Binding the whole install root(s) covers them regardless of install layout.
+    for prefix in (sys.base_prefix, sys.prefix):
+        resolved = Path(prefix).resolve()
+        if resolved.is_dir():
+            python_roots.add(str(resolved))
+    package_root = str(Path(__file__).resolve().parent.parent)
+    python_roots.add(package_root)
+    return sorted(python_roots)
+
+
 class Runtime:
     """Rust-owned Agent Runtime with a Python API."""
 
@@ -31,6 +51,15 @@ class Runtime:
         tools: Iterable[PythonTool | HostTool] = (),
         builtin_tools: Iterable[str] = (),
         builtin_sandbox: SandboxPolicy = SandboxPolicy(),
+        warm_pool: int = 0,
+        warm_pool_idle_ms: int = 30_000,
+        bash_sessions: Iterable[str] = (),
+        bash_session_idle_ms: int = 300_000,
+        cgroup_v2: bool = False,
+        event_log: str | None = None,
+        before_tool_call: Callable[[dict[str, Any]], Awaitable[bool | str]] | None = None,
+        after_tool_call: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        include_usage: bool = False,
         mcp_servers: Iterable[McpServer] = (),
         allow_mcp_servers: Iterable[str] | None = None,
         deny_mcp_servers: Iterable[str] = (),
@@ -40,8 +69,8 @@ class Runtime:
         max_context_tokens: int = 32_768,
         max_model_retries: int = 2,
         retry_backoff_ms: int = 100,
-        max_turns: int = 20,
-        max_tool_calls: int = 64,
+        max_turns: int = 50,
+        max_tool_calls: int = 128,
         max_concurrency: int = 4,
         temperature: float | None = None,
         max_tokens: int | None = None,
@@ -67,9 +96,17 @@ class Runtime:
         for name in names:
             if name not in ("deepseek", "openai"):
                 raise ValueError("provider must be deepseek or openai")
+            # The native client checks custom URLs before allowing a keyless loopback connection.
+            if name == "openai" and os.environ.get("OPENAI_BASE_URL"):
+                continue
             key = f"{name.upper()}_API_KEY"
             if model_adapter is None and not os.environ.get(key):
                 raise builtins.RuntimeError(f"{key} must be set before creating Runtime")
+        if not isinstance(include_usage, bool):
+            raise ValueError("include_usage must be a bool")
+        for hook in (before_tool_call, after_tool_call):
+            if hook is not None and not callable(hook):
+                raise TypeError("tool hooks must be callable")
         if max_context_tokens <= 0:
             raise ValueError("max_context_tokens must be greater than zero")
         if not 0 <= max_model_retries <= 10:
@@ -82,6 +119,28 @@ class Runtime:
             raise ValueError("max_tool_calls must be between 1 and 10000")
         if not 1 <= max_concurrency <= 1024:
             raise ValueError("max_concurrency must be between 1 and 1024")
+        if not 0 <= warm_pool <= 64:
+            raise ValueError("warm_pool must be between 0 and 64")
+        if not 1 <= warm_pool_idle_ms <= 3_600_000:
+            raise ValueError("warm_pool_idle_ms must be between 1 and 3600000")
+        if isinstance(bash_sessions, (str, bytes)) or not hasattr(bash_sessions, "__iter__"):
+            raise ValueError("bash_sessions must be an iterable of session names")
+        session_names = list(bash_sessions)
+        for session_name in session_names:
+            if (
+                not isinstance(session_name, str)
+                or not 1 <= len(session_name) <= 64
+                or any(not (c.isalnum() or c in "_-") or not c.isascii() for c in session_name)
+            ):
+                raise ValueError("session names must match [A-Za-z0-9_-]{1,64}")
+        if len(set(session_names)) != len(session_names):
+            raise ValueError("bash session names must be unique")
+        if not isinstance(cgroup_v2, bool):
+            raise ValueError("cgroup_v2 must be a bool")
+        if event_log is not None and (not isinstance(event_log, str) or not event_log):
+            raise ValueError("event_log must be a non-empty path or None")
+        if not 1 <= bash_session_idle_ms <= 24 * 3_600_000:
+            raise ValueError("bash_session_idle_ms must be between 1 and 86400000")
 
         config = {
             "system_prompt": system_prompt,
@@ -117,39 +176,39 @@ class Runtime:
             }
             for tool in sandboxed
         ]
-        paths = sysconfig.get_paths()
-        python_roots = {
-            str(Path(value).resolve())
-            for key, value in paths.items()
-            if key in {"stdlib", "platstdlib", "purelib", "platlib"} and Path(value).is_dir()
-        }
-        # The interpreter's own shared libraries (e.g. libpython3.so) can live outside
-        # the sysconfig dirs above for non-system installs (uv, pyenv, conda, ...).
-        # Binding the whole install root(s) covers them regardless of install layout.
-        for prefix in (sys.base_prefix, sys.prefix):
-            resolved = Path(prefix).resolve()
-            if resolved.is_dir():
-                python_roots.add(str(resolved))
-        package_root = str(Path(__file__).resolve().parent.parent)
-        python_roots.add(package_root)
         mounts = _mounts(mcp_servers, allow_mcp_servers, deny_mcp_servers)
-        builtins_config = {}
+        native_options: dict[str, Any] = {
+            "warm_pool": warm_pool,
+            "warm_pool_idle_ms": warm_pool_idle_ms,
+            "bash_session_names": session_names,
+            "bash_session_idle_ms": bash_session_idle_ms,
+            "cgroup_v2": cgroup_v2,
+        }
+        if before_tool_call is not None or after_tool_call is not None:
+            native_options["tool_hooks"] = ToolHooks(before_tool_call, after_tool_call)
+        if event_log is not None:
+            native_options["event_log"] = event_log
         if names := list(builtin_tools):
-            builtins_config = {
+            native_options.update({
                 "builtin_tools": names,
                 "builtin_sandbox_json": json.dumps(_sandbox(builtin_sandbox)),
-            }
+            })
         self._native = _native.NativeRuntime(
             json.dumps(config),
             json.dumps(tool_specs),
-            str(Path(sys.executable).resolve()),
-            json.dumps(sorted(python_roots)),
+            str(Path(sys.executable).resolve()) if sandboxed else "",
+            json.dumps(_python_roots()) if sandboxed else "[]",
             model_adapter,
             provider,
             **({"mcp_servers_json": json.dumps(mounts)} if mounts else {}),
-            **builtins_config,
+            include_usage=include_usage,
+            **native_options,
             **({"host_tools": hosts} if hosts else {}),
         )
+
+    async def close_bash_session(self, name: str) -> bool:
+        """Close a named persistent bash session, if open."""
+        return await self._native.close_bash_session(name)
 
     async def check_sandbox(self) -> None:
         """Probe bubblewrap and namespaces once. Raise SandboxError on failure."""
@@ -158,9 +217,19 @@ class Runtime:
         except RuntimeError as exc:
             raise SandboxError(str(exc)) from exc
 
-    async def run(self, prompt: str) -> RunResult:
-        """Run a prompt. Budget errors carry a JSON string in RuntimeError.checkpoint."""
-        raw = await self._native.run(prompt)
+    async def run(
+        self,
+        prompt: str,
+        *,
+        messages: Iterable[dict[str, Any]] = (),
+        system_prompt: str | None = None,
+    ) -> RunResult:
+        """Continue completed messages with a new prompt. Budget errors carry a checkpoint."""
+        raw = await self._native.run(
+            prompt,
+            messages_json=json.dumps(list(messages), ensure_ascii=False, allow_nan=False),
+            system_prompt=system_prompt,
+        )
         return RunResult(**json.loads(raw))
 
     async def resume(self, checkpoint: str) -> RunResult:
@@ -168,6 +237,17 @@ class Runtime:
         raw = await self._native.run(resume_from=checkpoint)
         return RunResult(**json.loads(raw))
 
-    async def stream(self, prompt: str) -> AsyncIterator[RuntimeEvent]:
-        async for raw in self._native.stream(prompt):
+    async def stream(
+        self,
+        prompt: str,
+        *,
+        messages: Iterable[dict[str, Any]] = (),
+        system_prompt: str | None = None,
+    ) -> AsyncIterator[RuntimeEvent]:
+        """Stream one run. The run_completed event carries messages and usage."""
+        async for raw in self._native.stream(
+            prompt,
+            messages_json=json.dumps(list(messages), ensure_ascii=False, allow_nan=False),
+            system_prompt=system_prompt,
+        ):
             yield RuntimeEvent.from_json(raw)

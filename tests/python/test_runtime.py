@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 import os
@@ -104,12 +105,53 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "DEEPSEEK_API_KEY"):
                 r_runtime.Runtime(provider=entries)
 
+    def test_warm_pool_and_session_options_are_validated_and_forwarded(self):
+        with patch.object(r_runtime, "_native", create=True) as native:
+            r_runtime.Runtime(
+                model=object(), warm_pool=2, warm_pool_idle_ms=500,
+                bash_sessions=("work",), bash_session_idle_ms=1_000,
+                cgroup_v2=False, event_log="/tmp/events.jsonl",
+            )
+            kwargs = native.NativeRuntime.call_args.kwargs
+            self.assertEqual(kwargs["warm_pool"], 2)
+            self.assertEqual(kwargs["warm_pool_idle_ms"], 500)
+            self.assertEqual(kwargs["bash_session_names"], ["work"])
+            self.assertEqual(kwargs["bash_session_idle_ms"], 1_000)
+            self.assertFalse(kwargs["cgroup_v2"])
+            self.assertEqual(kwargs["event_log"], "/tmp/events.jsonl")
+            for values in (
+                {"warm_pool": -1}, {"warm_pool": 65},
+                {"warm_pool_idle_ms": 0}, {"bash_sessions": 1},
+                {"bash_sessions": "work"}, {"bash_sessions": ("",)},
+                {"bash_session_idle_ms": 0}, {"cgroup_v2": 1},
+                {"event_log": ""},
+            ):
+                with self.assertRaises(ValueError):
+                    r_runtime.Runtime(model=object(), **values)
+
+    def test_close_bash_session_forwards(self):
+        with patch.object(r_runtime, "_native", create=True) as native:
+            native.NativeRuntime.return_value.close_bash_session = AsyncMock(return_value=True)
+            runtime = r_runtime.Runtime(model=object(), bash_sessions=("work",))
+            self.assertTrue(asyncio.run(runtime.close_bash_session("work")))
+            native.NativeRuntime.return_value.close_bash_session.assert_awaited_once_with("work")
+
     def test_stream_does_not_accept_resume_parameter(self):
         with patch.object(r_runtime, "_native", create=True):
             runtime = r_runtime.Runtime(model=object())
-        self.assertEqual(list(inspect.signature(runtime.stream).parameters), ["prompt"])
+        self.assertEqual(list(inspect.signature(runtime.stream).parameters),
+                         ["prompt", "messages", "system_prompt"])
         with self.assertRaises(TypeError):
             runtime.stream(resume_from="{}")
+
+    def test_non_python_tools_skip_interpreter_discovery(self):
+        with (
+            patch.object(sys, "executable", None),
+            patch("sysconfig.get_paths", side_effect=AssertionError),
+            patch.object(r_runtime, "_native", create=True) as native,
+        ):
+            r_runtime.Runtime(model=object(), builtin_tools=("read_file",))
+            self.assertEqual(native.NativeRuntime.call_args.args[2:4], ("", "[]"))
 
     def test_includes_both_interpreter_and_virtual_environment_roots(self):
         with tempfile.TemporaryDirectory() as base, tempfile.TemporaryDirectory() as venv:
@@ -118,7 +160,11 @@ class RuntimeTests(unittest.TestCase):
                 patch.object(sys, "prefix", venv),
                 patch.object(r_runtime, "_native", create=True) as native,
             ):
-                r_runtime.Runtime(model=object())
+                tool = r_runtime.PythonTool(
+                    name="lookup", import_path="example:lookup", description="Look up",
+                    input_schema={"type": "object"}, import_roots=(base,),
+                )
+                r_runtime.Runtime(model=object(), tools=[tool])
             roots = json.loads(native.NativeRuntime.call_args.args[3])
             for path in (base, venv):
                 self.assertIn(str(Path(path).resolve()), roots)

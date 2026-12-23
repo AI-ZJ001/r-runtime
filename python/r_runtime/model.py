@@ -34,6 +34,10 @@ class ModelEvent:
         return cls(type="text_delta", text=text)
 
     @classmethod
+    def reasoning_delta(cls, text: str) -> "ModelEvent":
+        return cls(type="reasoning_delta", text=text)
+
+    @classmethod
     def tool_call(cls, call_id: str, name: str, arguments: str) -> "ModelEvent":
         return cls(
             type="tool_call", id=call_id, name=name, arguments=arguments

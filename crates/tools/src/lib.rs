@@ -7,10 +7,10 @@ use std::{
 use async_trait::async_trait;
 use jsonschema::validator_for;
 use r_runtime_model::{ToolCall, ToolDefinition};
-use r_runtime_protocol::PythonToolSpec;
+use r_runtime_protocol::{PythonToolSpec, RuntimeEvent, ToolFailure};
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -27,12 +27,43 @@ pub enum ToolError {
     Timeout(String),
     #[error("tool `{0}` was cancelled")]
     Cancelled(String),
+    #[error("tool `{tool}` was denied: {reason}")]
+    Denied { tool: String, reason: String },
     #[error("could not launch tool `{tool}`: {message}")]
     WorkerFailedToStart { tool: String, message: String },
     #[error("tool `{tool}` failed: {message}")]
     Execution { tool: String, message: String },
     #[error("tool task failed: {0}")]
     Join(String),
+}
+
+impl ToolError {
+    pub fn failure(&self) -> ToolFailure {
+        let (category, code) = match self {
+            Self::WorkerFailedToStart { .. } => ("tool_error", "worker_failed_to_start"),
+            Self::Timeout(_) => ("tool_timeout", "tool_timeout"),
+            Self::Cancelled(_) => ("tool_error", "tool_cancelled"),
+            Self::Denied { .. } => ("tool_error", "tool_denied"),
+            _ => ("tool_error", "tool_error"),
+        };
+        ToolFailure {
+            category: category.into(),
+            code: code.into(),
+            message: self.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+pub trait ToolHooks: Send + Sync {
+    async fn before(&self, call: &ToolCall, arguments: &Value) -> Result<(), ToolError>;
+    async fn after(
+        &self,
+        call: &ToolCall,
+        arguments: &Value,
+        result: &Result<Value, ToolError>,
+        duration_ms: u64,
+    );
 }
 
 #[async_trait]
@@ -226,6 +257,7 @@ pub type TimedCallResult = (ToolCall, Result<Value, ToolError>, u64);
 #[derive(Clone)]
 pub struct ToolScheduler {
     sources: Vec<Arc<dyn ToolSource>>,
+    hooks: Option<Arc<dyn ToolHooks>>,
     permits: Arc<Semaphore>,
     max_concurrency: usize,
 }
@@ -243,6 +275,7 @@ impl ToolScheduler {
         }
         Ok(Self {
             sources: vec![Arc::new(PythonSource { registry, executor })],
+            hooks: None,
             permits: Arc::new(Semaphore::new(max_concurrency)),
             max_concurrency,
         })
@@ -250,6 +283,10 @@ impl ToolScheduler {
 
     pub fn add_source(&mut self, source: Arc<dyn ToolSource>) {
         self.sources.push(source);
+    }
+
+    pub fn set_hooks(&mut self, hooks: Arc<dyn ToolHooks>) {
+        self.hooks = Some(hooks);
     }
 
     pub async fn snapshot(&self) -> Result<ToolCatalog, ToolError> {
@@ -323,100 +360,119 @@ impl ToolScheduler {
         calls: Vec<ToolCall>,
         cancellation: CancellationToken,
     ) -> Result<Vec<TimedCallResult>, ToolError> {
-        let mut results = Vec::with_capacity(calls.len());
-        let mut pending = JoinSet::<(usize, ToolCall, Result<Value, ToolError>, u64)>::new();
-        let mut parallel_results = Vec::<(usize, ToolCall, Result<Value, ToolError>, u64)>::new();
-
-        for (index, call) in calls.into_iter().enumerate() {
-            let (entry, arguments) = match catalog.resolve(&call) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    results.push((index, call, Err(error), 0));
-                    continue;
-                }
-            };
-            if !entry.tool.parallel_safe {
-                drain_parallel(&mut pending, &mut parallel_results).await?;
-                let start = Instant::now();
-                let result = self
-                    .execute_one(entry, arguments, call.clone(), cancellation.child_token())
-                    .await;
-                results.push((index, call, result, start.elapsed().as_millis() as u64));
-                continue;
-            }
-
-            let call_started = Instant::now();
-            while pending.len() >= self.max_concurrency {
-                if let Some(joined) = pending.join_next().await {
-                    parallel_results.push(joined.map_err(|e| ToolError::Join(e.to_string()))?);
-                }
-            }
-
-            let permit = Arc::clone(&self.permits)
-                .acquire_owned()
-                .await
-                .map_err(|e| ToolError::Join(e.to_string()))?;
-
-            let token = cancellation.child_token();
-            pending.spawn(async move {
-                let _permit = permit;
-                let result = execute_call(entry, arguments, call.clone(), token).await;
-                let elapsed_ms = call_started.elapsed().as_millis() as u64;
-                (index, call, result, elapsed_ms)
-            });
-        }
-        drain_parallel(&mut pending, &mut parallel_results).await?;
-        results.extend(parallel_results);
-        results.sort_by_key(|(index, _, _, _)| *index);
-        Ok(results
-            .into_iter()
-            .map(|(_, call, result, elapsed_ms)| (call, result, elapsed_ms))
-            .collect())
+        self.execute_snapshot_with_events(catalog, calls, cancellation, None)
+            .await
     }
 
-    async fn execute_one(
+    pub async fn execute_snapshot_with_events(
         &self,
-        entry: Arc<Entry>,
-        arguments: Value,
-        call: ToolCall,
+        catalog: &ToolCatalog,
+        calls: Vec<ToolCall>,
         cancellation: CancellationToken,
-    ) -> Result<Value, ToolError> {
-        let _permit = tokio::select! {
-            _ = cancellation.cancelled() => return Err(ToolError::Cancelled(call.name)),
-            permit = self.permits.acquire() => permit.map_err(|err| ToolError::Join(err.to_string()))?,
-        };
-        execute_call(entry, arguments, call, cancellation).await
+        events: impl Into<Option<mpsc::Sender<RuntimeEvent>>>,
+    ) -> Result<Vec<TimedCallResult>, ToolError> {
+        let events = events.into();
+        let mut results = Vec::with_capacity(calls.len());
+        let mut pending = JoinSet::new();
+        for (index, call) in calls.into_iter().enumerate() {
+            let resolved = catalog.resolve(&call);
+            let parallel = resolved
+                .as_ref()
+                .is_ok_and(|(entry, _)| entry.tool.parallel_safe);
+            while !parallel || pending.len() >= self.max_concurrency {
+                let Some(joined) = pending.join_next().await else {
+                    break;
+                };
+                results.push(joined.map_err(|e| ToolError::Join(e.to_string()))??);
+            }
+            let future = execute_call(
+                resolved,
+                call,
+                cancellation.child_token(),
+                self.permits.clone(),
+                self.hooks.clone(),
+                events.clone(),
+            );
+            if parallel {
+                pending.spawn(async move { future.await.map(|result| (index, result)) });
+            } else {
+                results.push((index, future.await?));
+            }
+        }
+        while let Some(joined) = pending.join_next().await {
+            results.push(joined.map_err(|e| ToolError::Join(e.to_string()))??);
+        }
+        results.sort_by_key(|(index, _)| *index);
+        Ok(results.into_iter().map(|(_, result)| result).collect())
     }
 }
 
 #[tracing::instrument(skip_all,fields(tool = %call.name, tool_call_id = %call.id))]
 async fn execute_call(
-    entry: Arc<Entry>,
-    arguments: Value,
+    resolved: Result<(Arc<Entry>, Value), ToolError>,
     call: ToolCall,
     cancellation: CancellationToken,
-) -> Result<Value, ToolError> {
-    let name = call.name.clone();
-    let deadline = Duration::from_millis(entry.tool.timeout_ms);
-    tokio::select! {
+    permits: Arc<Semaphore>,
+    hooks: Option<Arc<dyn ToolHooks>>,
+    events: Option<mpsc::Sender<RuntimeEvent>>,
+) -> Result<TimedCallResult, ToolError> {
+    if let Some(events) = &events {
+        let arguments = match &resolved {
+            Ok((_, args)) => args.clone(),
+            Err(_) if call.arguments.len() <= 1024 * 1024 => {
+                serde_json::from_str(&call.arguments).unwrap_or(Value::Null)
+            }
+            Err(_) => Value::Null,
+        };
+        events
+            .send(RuntimeEvent::ToolStarted {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments,
+            })
+            .await
+            .map_err(|_| ToolError::Join("event receiver was dropped".into()))?;
+    }
+    let mut started = None;
+    let mut hook_args = None;
+    let result = tokio::select! {
         biased;
-        _ = cancellation.cancelled() => Err(ToolError::Cancelled(name)),
-        result = timeout(deadline, entry.source.call(
-            &entry.tool.original_name, call, arguments, cancellation.clone()
-        )) => {
-            result.map_err(|_| ToolError::Timeout(name))?
+        _ = cancellation.cancelled() => Err(ToolError::Cancelled(call.name.clone())),
+        result = async {
+            let (entry, arguments) = resolved?;
+            if let Some(hooks) = &hooks {
+                hook_args = Some(arguments.clone());
+                hooks.before(&call, &arguments).await?;
+            }
+            // An approval wait consumes neither an execution slot nor the timeout.
+            let _permit = permits.acquire().await.map_err(|e| ToolError::Join(e.to_string()))?;
+            started = Some(Instant::now());
+            timeout(Duration::from_millis(entry.tool.timeout_ms), entry.source.call(
+                &entry.tool.original_name, call.clone(), arguments, cancellation.clone()
+            )).await.map_err(|_| ToolError::Timeout(call.name.clone()))?
+        } => result,
+    };
+    let duration_ms = started.map_or(0, |start| start.elapsed().as_millis() as u64);
+    if let Some(events) = events {
+        events
+            .send(RuntimeEvent::ToolFinished {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                duration_ms,
+                output: result.as_ref().ok().cloned().unwrap_or(Value::Null),
+                error: result.as_ref().err().map(ToolError::failure),
+            })
+            .await
+            .map_err(|_| ToolError::Join("event receiver was dropped".into()))?;
+    }
+    if let (Some(hooks), Some(arguments)) = (hooks, hook_args) {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {},
+            _ = hooks.after(&call, &arguments, &result, duration_ms) => {},
         }
     }
-}
-
-async fn drain_parallel(
-    pending: &mut JoinSet<(usize, ToolCall, Result<Value, ToolError>, u64)>,
-    completed: &mut Vec<(usize, ToolCall, Result<Value, ToolError>, u64)>,
-) -> Result<(), ToolError> {
-    while let Some(result) = pending.join_next().await {
-        completed.push(result.map_err(|e| ToolError::Join(e.to_string()))?);
-    }
-    Ok(())
+    Ok((call, result, duration_ms))
 }
 
 #[cfg(test)]

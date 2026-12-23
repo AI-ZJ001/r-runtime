@@ -38,8 +38,22 @@ pub(super) fn is_summary(message: &Message) -> bool {
 
 impl AgentRuntime {
     pub(super) async fn compact_history(&self, state: &mut RunCheckpoint, budget: usize) {
+        // Trim complete prior turns before touching the active prompt's tool batches.
+        self.compact_window(state, budget, Role::User).await;
+        if state
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .nth(1)
+            .is_none()
+        {
+            self.compact_window(state, budget, Role::Assistant).await;
+        }
+    }
+
+    async fn compact_window(&self, state: &mut RunCheckpoint, budget: usize, role: Role) {
         let messages = &state.messages;
-        let fallback = trim_range(messages, budget);
+        let fallback = trim_range(messages, budget, role);
         if fallback.is_empty() {
             return;
         }
@@ -48,7 +62,11 @@ impl AgentRuntime {
             .min(self.config.max_tokens.unwrap_or(u32::MAX) as usize)
             .min(self.config.max_context_tokens / 4);
         let reserve = limit + estimated_tokens(&Message::assistant(PREFIX));
-        let range = trim_range(messages, budget.saturating_sub(reserve));
+        let mut range = trim_range(messages, budget.saturating_sub(reserve), role);
+        // Preserve the first evicted prompt as the user message paired with its summary.
+        if role == Role::User {
+            range.start += 1;
+        }
         let old = &messages[range.clone()];
         let retained = messages[..range.start]
             .iter()
@@ -56,13 +74,16 @@ impl AgentRuntime {
             .map(estimated_tokens)
             .sum::<usize>();
         let goal = &messages[range.start - 1];
-        let summary =
-            tokio::time::timeout(Duration::from_secs(30), self.summarize(goal, old, limit))
-                .await
-                .ok()
-                .flatten();
+        let summary = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.summarize(goal, old, limit, &mut state.usage),
+        )
+        .await
+        .ok()
+        .flatten();
         if let Some(summary) = summary {
-            let retained_bytes = state.conversation_bytes() - RunCheckpoint::history_bytes(old);
+            let retained_bytes = state.conversation_bytes()
+                - RunCheckpoint::history_bytes(old, role == Role::Assistant);
             if retained + estimated_tokens(&summary) <= budget
                 && retained_bytes + summary.content.as_ref().map_or(0, String::len)
                     <= 16 * 1024 * 1024
@@ -74,8 +95,14 @@ impl AgentRuntime {
         state.messages.drain(fallback);
     }
 
-    async fn summarize(&self, goal: &Message, old: &[Message], limit: usize) -> Option<Message> {
-        if !old.iter().any(|m| !m.tool_calls.is_empty()) {
+    async fn summarize(
+        &self,
+        goal: &Message,
+        old: &[Message],
+        limit: usize,
+        usage: &mut Option<ModelTokenUsage>,
+    ) -> Option<Message> {
+        if old.len() == 1 && is_summary(&old[0]) {
             return None;
         }
         let instructions = Message::system(INSTRUCTIONS);
@@ -109,7 +136,13 @@ impl AgentRuntime {
                     text.push_str(&delta);
                 }
                 ModelEvent::ToolCall(_) => return None,
-                ModelEvent::Completed { .. } => break,
+                ModelEvent::ReasoningDelta(_) => continue,
+                ModelEvent::Completed {
+                    usage: reported, ..
+                } => {
+                    add_usage(usage, reported);
+                    break;
+                }
             }
         }
         let summary = Message::assistant(format!("{PREFIX}{}", text.trim()));
@@ -117,30 +150,34 @@ impl AgentRuntime {
     }
 }
 
-// Approximate one token per four characters plus framing for each message.
-fn estimated_tokens(message: &Message) -> usize {
-    let mut chars = message
-        .content
-        .as_deref()
-        .unwrap_or_default()
+// Approximate tokens: ASCII ~4 chars/token, non-ASCII ~1 char/token, plus framing.
+pub(super) fn estimate_text_tokens(text: &str) -> usize {
+    let quarters: usize = text
         .chars()
-        .count();
-    if let Some(id) = &message.tool_call_id {
-        chars += id.chars().count();
-    }
-    for call in &message.tool_calls {
-        chars +=
-            call.id.chars().count() + call.name.chars().count() + call.arguments.chars().count();
-    }
-    4 + chars.div_ceil(4)
+        .map(|ch| if ch.is_ascii() { 1 } else { 4 })
+        .sum();
+    quarters.div_ceil(4)
 }
 
-pub(super) fn trim_range(messages: &[Message], budget: usize) -> Range<usize> {
-    // Pin both prompts and the newest assistant turn with all its tool results.
+fn estimated_tokens(message: &Message) -> usize {
+    let mut tokens = estimate_text_tokens(message.content.as_deref().unwrap_or_default());
+    if let Some(id) = &message.tool_call_id {
+        tokens += estimate_text_tokens(id);
+    }
+    for call in &message.tool_calls {
+        tokens += estimate_text_tokens(&call.id)
+            + estimate_text_tokens(&call.name)
+            + estimate_text_tokens(&call.arguments);
+    }
+    4 + tokens
+}
+
+// Pin the latest user exchange or, within it, the newest complete tool batch.
+pub(super) fn trim_range(messages: &[Message], budget: usize, role: Role) -> Range<usize> {
     let mut turns = messages
         .iter()
         .enumerate()
-        .filter_map(|(i, message)| (message.role == Role::Assistant).then_some(i));
+        .filter_map(|(i, message)| (message.role == role).then_some(i));
     let Some(first) = turns.next() else {
         return 0..0;
     };
@@ -163,4 +200,17 @@ pub(super) fn trim_range(messages: &[Message], budget: usize) -> Range<usize> {
         keep = start;
     }
     first..keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_estimate_handles_ascii_and_cjk() {
+        assert_eq!(estimate_text_tokens(""), 0);
+        assert_eq!(estimate_text_tokens("abcd"), 1);
+        assert_eq!(estimate_text_tokens("你好"), 2);
+        assert_eq!(estimate_text_tokens("a你"), 2);
+    }
 }

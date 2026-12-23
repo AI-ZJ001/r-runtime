@@ -26,9 +26,8 @@ class HostBridge:
         return _HostCall(self._tool)
 
 
-class _HostCall:
-    def __init__(self, tool: HostTool) -> None:
-        self.tool = tool
+class _PendingCall:
+    def __init__(self) -> None:
         self.task: asyncio.Task | None = None
         self.cancelled = False
 
@@ -37,6 +36,46 @@ class _HostCall:
         self.cancelled = True
         if self.task is not None:
             self.task.cancel()
+
+
+class ToolHooks:
+    def __init__(self, before, after) -> None:
+        self.before, self.after = before, after
+
+    def start(self, after: bool):
+        hook = self.after if after else self.before
+        return None if hook is None else _HookCall(hook, after)
+
+
+class _HookCall(_PendingCall):
+    def __init__(self, hook, after: bool) -> None:
+        super().__init__()
+        self.hook, self.after = hook, after
+
+    async def run(self, data_json: str) -> str | None:
+        if self.cancelled:
+            return "approval cancelled"
+        self.task = asyncio.current_task()
+        try:
+            decision = await self.hook(json.loads(data_json))
+            if self.after or decision is True:
+                return None
+            if decision is False:
+                return "not approved"
+            if isinstance(decision, str) and decision.strip():
+                return decision
+            return "invalid approval decision"
+        except BaseException:
+            # Exception text may contain private host data.
+            return "tool hook failed"
+        finally:
+            self.task = None
+
+
+class _HostCall(_PendingCall):
+    def __init__(self, tool: HostTool) -> None:
+        super().__init__()
+        self.tool = tool
 
     def _sync(self, arguments: dict, slot: object) -> Any:
         # Hold the Rust concurrency slot even if the awaiting task is cancelled.

@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use futures_core::Stream;
 use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
-use reqwest::{header, Url};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -179,6 +179,7 @@ pub struct ModelRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelEvent {
     TextDelta(String),
+    ReasoningDelta(String),
     ToolCall(ToolCall),
     Completed {
         finish_reason: Option<String>,
@@ -281,7 +282,8 @@ pub struct OpenAIProvider {
     client: reqwest::Client,
     endpoint: Url,
     model: String,
-    api_key: String,
+    api_key: Option<String>,
+    include_usage: bool,
 }
 
 impl fmt::Debug for OpenAIProvider {
@@ -310,11 +312,21 @@ impl DeepSeekProvider {
         base_url: impl AsRef<str>,
         model: impl Into<String>,
     ) -> ModelResult<Self> {
+        let api_key = api_key.into();
+        if api_key.trim().is_empty() {
+            return Err(ModelError::Configuration(
+                "DEEPSEEK_API_KEY is empty".into(),
+            ));
+        }
         OpenAIProvider::new(api_key, base_url, model).map(Self)
     }
 
     pub fn model(&self) -> &str {
         self.0.model()
+    }
+
+    pub fn with_include_usage(self, enabled: bool) -> Self {
+        Self(self.0.with_include_usage(enabled))
     }
 
     fn request_body(&self, request: &ModelRequest) -> Value {
@@ -343,8 +355,7 @@ impl ModelProvider for OpenAIProvider {
 
 impl OpenAIProvider {
     pub fn from_env(model: impl Into<String>) -> ModelResult<Self> {
-        let api_key = std::env::var("OPENAI_API_KEY")
-            .map_err(|_| ModelError::Configuration("OPENAI_API_KEY is not set".into()))?;
+        let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let base_url = std::env::var("OPENAI_BASE_URL")
             .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
         Self::new(api_key, base_url, model)
@@ -358,9 +369,6 @@ impl OpenAIProvider {
         let api_key = api_key.into();
         let base_url = base_url.as_ref().trim_end_matches('/');
         let model = model.into();
-        if api_key.trim().is_empty() {
-            return Err(ModelError::Configuration("API key is empty".into()));
-        }
         if model.trim().is_empty() {
             return Err(ModelError::Configuration("model name is empty".into()));
         }
@@ -376,7 +384,22 @@ impl OpenAIProvider {
                 "base URL must be an http(s) URL without credentials, query, or fragment".into(),
             ));
         }
-        let client = reqwest::Client::builder()
+        let local = matches!(
+            endpoint.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]")
+        );
+        let api_key = (!api_key.trim().is_empty()).then_some(api_key);
+        let mut client = reqwest::Client::builder();
+        if local {
+            client = client
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none());
+        } else if api_key.is_none() {
+            return Err(ModelError::Configuration(
+                "OPENAI_API_KEY is required for non-loopback endpoints".into(),
+            ));
+        }
+        let client = client
             .build()
             .map_err(|err| ModelError::Configuration(err.to_string()))?;
         Ok(Self {
@@ -384,6 +407,7 @@ impl OpenAIProvider {
             endpoint,
             model,
             api_key,
+            include_usage: false,
         })
     }
 
@@ -391,11 +415,20 @@ impl OpenAIProvider {
         &self.model
     }
 
-    async fn send(&self, body: Value) -> ModelResult<ModelStream> {
-        let response = self
-            .client
-            .post(self.endpoint.clone())
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.api_key))
+    pub fn with_include_usage(mut self, enabled: bool) -> Self {
+        self.include_usage = enabled;
+        self
+    }
+
+    async fn send(&self, mut body: Value) -> ModelResult<ModelStream> {
+        if self.include_usage {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        let mut request = self.client.post(self.endpoint.clone());
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
+        let response = request
             .json(&body)
             .send()
             .await
@@ -403,8 +436,10 @@ impl OpenAIProvider {
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            let message = read_error_body(response).await;
-            let message = message.replace(&self.api_key, "[REDACTED]");
+            let mut message = read_error_body(response).await;
+            if let Some(key) = &self.api_key {
+                message = message.replace(key, "[REDACTED]");
+            }
             return Err(ModelError::Http { status, message });
         }
 
@@ -481,6 +516,9 @@ fn apply_completion_data(
         *usage = Some(value.into());
     }
     if let Some(choice) = parsed.choices.into_iter().next() {
+        if let Some(text) = choice.delta.reasoning_content.filter(|s| !s.is_empty()) {
+            events.push(ModelEvent::ReasoningDelta(text));
+        }
         if let Some(content) = choice.delta.content {
             if !content.is_empty() {
                 events.push(ModelEvent::TextDelta(content));
@@ -812,6 +850,7 @@ struct Choice {
 #[derive(Default, Deserialize)]
 struct Delta {
     content: Option<String>,
+    reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Vec<ToolCallDelta>,
 }
@@ -912,6 +951,23 @@ mod tests {
                 arguments: "{\"path\":\"a.txt\"}".into(),
             }
         );
+    }
+
+    #[test]
+    fn only_loopback_can_omit_credentials() {
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let provider = OpenAIProvider::new("", format!("http://{host}:18080/v1"), "m").unwrap();
+            assert!(provider.api_key.is_none());
+        }
+        for host in [
+            "localhost.example.org",
+            "127.0.0.1.example.org",
+            "192.0.2.1",
+            "[::2]",
+        ] {
+            let error = OpenAIProvider::new(" ", format!("http://{host}/v1"), "m").unwrap_err();
+            assert!(error.to_string().contains("OPENAI_API_KEY"));
+        }
     }
 
     #[test]
@@ -1065,6 +1121,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(body["model"], DEFAULT_MODEL);
+            assert!(body.get("stream_options").is_none());
             if deepseek {
                 assert_eq!(body["thinking"]["type"], "disabled");
             } else {

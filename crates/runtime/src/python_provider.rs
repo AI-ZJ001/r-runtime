@@ -74,11 +74,14 @@ fn parse_event(raw: &str) -> ModelResult<ModelEvent> {
     let value: Value = serde_json::from_str(raw)
         .map_err(|_| ModelError::Protocol("Python model event is invalid JSON".into()))?;
     match value.get("type").and_then(Value::as_str) {
-        Some("text_delta") => value
+        Some(kind @ ("text_delta" | "reasoning_delta")) => value
             .get("text")
             .and_then(Value::as_str)
-            .map(|text| ModelEvent::TextDelta(text.to_owned()))
-            .ok_or_else(|| ModelError::Protocol("text_delta requires text".into())),
+            .map(|text| match kind {
+                "reasoning_delta" => ModelEvent::ReasoningDelta(text.to_owned()),
+                _ => ModelEvent::TextDelta(text.to_owned()),
+            })
+            .ok_or_else(|| ModelError::Protocol(format!("{kind} requires text"))),
         Some("tool_call") => {
             let id = string_field(&value, "id")?;
             let name = string_field(&value, "name")?;

@@ -118,19 +118,26 @@ pub enum RuntimeEvent {
     TextDelta {
         text: String,
     },
+    ReasoningDelta {
+        text: String,
+    },
     ToolStarted {
         tool_call_id: String,
         name: String,
+        arguments: Value,
     },
     ToolFinished {
         tool_call_id: String,
         name: String,
+        output: Value,
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<ToolFailure>,
     },
     RunCompleted {
         text: String,
+        messages: Vec<Value>,
+        usage: Option<ModelTokenUsage>,
     },
     RunFailed {
         message: String,
@@ -146,7 +153,7 @@ pub struct ToolFailure {
     pub message: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ModelTokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -159,6 +166,8 @@ pub struct RunResult {
     pub text: String,
     pub turns: u32,
     pub tool_calls: u32,
+    pub messages: Vec<Value>,
+    pub usage: Option<ModelTokenUsage>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -220,11 +229,11 @@ fn default_retry_backoff_ms() -> u64 {
 }
 
 fn default_max_turns() -> u32 {
-    20
+    50
 }
 
 fn default_max_tool_calls() -> u32 {
-    64
+    128
 }
 
 fn default_max_concurrency() -> usize {
