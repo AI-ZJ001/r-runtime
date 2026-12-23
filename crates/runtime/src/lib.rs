@@ -11,7 +11,7 @@ use r_runtime_model::{
     DeepSeekProvider, FallbackModelProvider, FallbackTarget, ModelProvider, OpenAIProvider,
 };
 use r_runtime_protocol::{PythonToolSpec, RuntimeConfig, RuntimeEvent};
-use r_runtime_sandbox::{SandboxConfig, SandboxedPythonExecutor};
+use r_runtime_sandbox::{BuiltinSource, SandboxConfig, SandboxedPythonExecutor};
 use r_runtime_tools::{ToolRegistry, ToolScheduler};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -83,7 +83,7 @@ impl PyNativeRuntime {
 impl PyNativeRuntime {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider=Provider::Single("deepseek".into()), *, mcp_servers_json="[]", host_tools=None))]
+    #[pyo3(signature = (config_json, tools_json, python_executable, python_roots_json, model_adapter=None, provider=Provider::Single("deepseek".into()), *, mcp_servers_json="[]", host_tools=None, builtin_tools=None, builtin_sandbox_json="{}"))]
     fn new(
         config_json: &str,
         tools_json: &str,
@@ -93,6 +93,8 @@ impl PyNativeRuntime {
         provider: Provider,
         mcp_servers_json: &str,
         host_tools: Option<Vec<host::Registration>>,
+        builtin_tools: Option<Vec<String>>,
+        builtin_sandbox_json: &str,
     ) -> PyResult<Self> {
         init_tracing();
         let config: RuntimeConfig = serde_json::from_str(config_json)
@@ -135,6 +137,13 @@ impl PyNativeRuntime {
         );
         let mut scheduler = ToolScheduler::new(registry, executor.clone(), config.max_concurrency)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        if let Some(names) = builtin_tools {
+            let policy = serde_json::from_str(builtin_sandbox_json)
+                .map_err(|_| PyValueError::new_err("invalid builtin sandbox policy"))?;
+            let source = BuiltinSource::new(executor.clone(), names, policy)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            scheduler.add_source(Arc::new(source));
+        }
         let servers: Vec<McpServer> = serde_json::from_str(mcp_servers_json)
             .map_err(|_| PyValueError::new_err("invalid MCP configuration"))?;
         let mut names = std::collections::HashSet::new();

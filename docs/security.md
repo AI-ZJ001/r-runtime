@@ -10,6 +10,7 @@ the tool. Anything a tool can read may reach the model in its result.
 | Registration | Trust and isolation | Use for |
 | --- | --- | --- |
 | `@tool`, `PythonTool` | Each invocation runs in a fresh Linux sandbox. Imports and annotation inference performed by your app run on the host. | Importable tools that need restricted file or network access |
+| `builtin_tools` | A fresh Linux sandbox per invocation | Explicitly enabled Bash and file operations |
 | `McpServer` | Trusted server outside the sandbox with local account or remote service permissions | Existing services you have reviewed and filtered |
 | `HostTool(fn, trusted=True)` | Explicitly trusted, unsandboxed code in the host Python process | Closures and existing framework callbacks that need host state |
 
@@ -18,6 +19,31 @@ bubblewrap and policy failures never switch a tool to host execution. To
 preserve isolation, move local logic into an importable module and pass data
 as arguments. Only wrap the original function in `HostTool` after reviewing
 the additional access it receives.
+
+## Built-in tools
+
+Only names in `builtin_tools` are registered. Each call uses the Python
+worker's bubblewrap launcher, namespace and seccomp policies, resource
+limits and fresh scratch space. Built-ins require bubblewrap with
+`--perms` and `--ro-bind-data` to mount the embedded Rust worker.
+They omit Python prefixes, package and import mounts. They see system
+library directories and Bash also sees `/bin` and `/usr/bin`. System
+installations can include other programs and libraries, including Python.
+Built-ins reject write grants overlapping their system binary or library mounts.
+
+File tools require an absolute path under `read_roots` or `write_roots`,
+reject `..` and symbolic links, and use the most specific matching grant.
+`write_file` requires a write grant even for paths under `/tmp`. It
+overwrites existing files and can leave partial writes on failure.
+`bash` can use every program and mount in the sandbox, including private
+scratch space. Granting Bash can allow reading or modifying files even
+when the corresponding file tools are disabled. Avoid sensitive roots.
+
+The smaller of 4 MiB and `output_limit_bytes` bounds the escaped text
+payload. Bash uses that budget first for stdout and then stderr, with a
+64 KiB raw stderr cap. Exit status and truncation metadata are separate.
+Timeout or cancellation kills the bubblewrap process group. The private
+PID namespace and parent-death signal cover descendants in new sessions.
 
 ## Host tools
 
@@ -129,7 +155,7 @@ before importing the tool. Resource limits are per process or file. They do
 not provide aggregate CPU, memory, process-count or disk quotas. A call uses
 a fresh process and scratch space. See [latency measurements](performance.md).
 
-The encoded request is capped at 1 MiB. The response is capped at 4 MiB or
+For Python tools, the encoded request is capped at 1 MiB. The response is capped at 4 MiB or
 the configured output limit, whichever is smaller. Stderr is capped at
 64 KiB. Direct file-descriptor writes can corrupt the protocol. Keep tool
 return values JSON-compatible. Rust forwards recognized exception class

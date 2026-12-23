@@ -10,8 +10,16 @@ from typing import AsyncIterator, Iterable
 from .events import RunResult, RuntimeEvent
 from .errors import SandboxError
 from ._bridge import HostBridge, PythonModelBridge
-from .tools import HostTool, PythonTool
+from .tools import HostTool, PythonTool, SandboxPolicy
 from .mcp import McpServer, _mounts
+
+
+def _sandbox(policy: SandboxPolicy) -> dict:
+    return {
+        **asdict(policy),
+        "read_roots": [str(Path(root).resolve(strict=True)) for root in policy.read_roots],
+        "write_roots": [str(Path(root).resolve(strict=True)) for root in policy.write_roots],
+    }
 
 
 class Runtime:
@@ -21,6 +29,8 @@ class Runtime:
         self,
         *,
         tools: Iterable[PythonTool | HostTool] = (),
+        builtin_tools: Iterable[str] = (),
+        builtin_sandbox: SandboxPolicy = SandboxPolicy(),
         mcp_servers: Iterable[McpServer] = (),
         allow_mcp_servers: Iterable[str] | None = None,
         deny_mcp_servers: Iterable[str] = (),
@@ -102,11 +112,7 @@ class Runtime:
                 "import_roots": [str(Path(root).resolve(strict=True)) for root in tool.import_roots],
                 "description": tool.description,
                 "input_schema": tool.input_schema,
-                "sandbox": {
-                    **asdict(tool.sandbox),
-                    "read_roots": [str(Path(root).resolve(strict=True)) for root in tool.sandbox.read_roots],
-                    "write_roots": [str(Path(root).resolve(strict=True)) for root in tool.sandbox.write_roots],
-                },
+                "sandbox": _sandbox(tool.sandbox),
                 "parallel_safe": tool.parallel_safe,
             }
             for tool in sandboxed
@@ -127,6 +133,12 @@ class Runtime:
         package_root = str(Path(__file__).resolve().parent.parent)
         python_roots.add(package_root)
         mounts = _mounts(mcp_servers, allow_mcp_servers, deny_mcp_servers)
+        builtins_config = {}
+        if names := list(builtin_tools):
+            builtins_config = {
+                "builtin_tools": names,
+                "builtin_sandbox_json": json.dumps(_sandbox(builtin_sandbox)),
+            }
         self._native = _native.NativeRuntime(
             json.dumps(config),
             json.dumps(tool_specs),
@@ -135,6 +147,7 @@ class Runtime:
             model_adapter,
             provider,
             **({"mcp_servers_json": json.dumps(mounts)} if mounts else {}),
+            **builtins_config,
             **({"host_tools": hosts} if hosts else {}),
         )
 

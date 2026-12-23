@@ -120,6 +120,7 @@ can recover from tool failures. Inspect `tool_finished` events for
 | Registration | Where it runs | When to use it |
 | --- | --- | --- |
 | `@tool` or `PythonTool` | Fresh Linux sandbox per invocation | Importable functions with limited access to files and the network |
+| `builtin_tools` | Fresh Linux sandbox per invocation | Bash commands and text files without Python tool modules |
 | `McpServer` | Unsandboxed local process or remote service | A trusted server with existing tools |
 | `HostTool(fn, trusted=True)` | Unsandboxed in your Python process | Reviewed callbacks that need live application state |
 
@@ -142,6 +143,28 @@ for independent calls that can safely overlap. Rust runs adjacent opted-in
 calls concurrently (default `max_concurrency=4`) and returns results in
 request order. A serial call separates parallel groups. Separate runs can
 still overlap.
+
+### Enable sandboxed built-ins
+
+All four tools are off by default. Pass only the names the model needs.
+This example grants read access to an existing workspace.
+
+```python
+from pathlib import Path
+from r_runtime import Runtime, SandboxPolicy
+
+workspace = str(Path("workspace").resolve(strict=True))
+runtime = Runtime(
+    builtin_tools=("read_file", "list_dir"),
+    builtin_sandbox=SandboxPolicy(read_roots=(workspace,)),
+)
+```
+
+Use absolute paths in calls. Add `write_file` and grant a separate
+`write_roots` directory to create or overwrite files. Enabling `bash`
+allows arbitrary commands within the same policy, including writes to
+any writable mount even when `write_file` is disabled. See the
+[arguments and return values](docs/architecture.md#sandboxed-built-ins).
 
 ### Mount an MCP server
 

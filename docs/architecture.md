@@ -26,7 +26,7 @@ checks require bubblewrap and [kernel support](security.md).
    order. Only opt in when simultaneous calls are safe for shared resources.
 4. The first sandboxed call checks bubblewrap and namespace support.
    Concurrent calls share the check. Each call starts a fresh sandbox.
-   A versioned JSON request on
+   For Python tools, a versioned JSON request on
    stdin identifies a module function and keyword arguments. The worker
    imports it, awaits an awaitable result if needed and returns one JSON
    frame on stdout. Python prints during invocation go to stderr.
@@ -89,6 +89,7 @@ Check file paths inside the tool if users may only access a subset.
 | Registration | Execution boundary | Typical use |
 | --- | --- | --- |
 | `@tool`, `PythonTool` | Fresh Linux sandbox per call, import by module path | Isolated file or computation tools |
+| `builtin_tools` | Fresh Linux sandbox per call with an embedded Rust worker | Bash and file operations |
 | `McpServer` | Trusted unsandboxed stdio child or remote HTTP server | Discovery and invocation of existing server tools |
 | `HostTool(fn, trusted=True)` | Explicitly trusted unsandboxed callback in the host Python process | Closures, bound methods or existing async services |
 
@@ -96,6 +97,27 @@ The Rust scheduler takes one catalog snapshot per model turn. Names must
 be unique across sources. Argument validation, scheduling and result order
 apply to the whole batch. Registration selects the execution boundary.
 Sandbox errors never cause a fallback to a host callback.
+
+### Sandboxed built-ins
+
+`Runtime(builtin_tools=(), builtin_sandbox=SandboxPolicy())` adds optional
+keyword-only parameters. Existing imports, constructors, events and error
+categories remain supported. No migration or version bump is required.
+The selected names share one policy, use the catalog's JSON Schema validation
+and run serially in a batch. Omitted names remain available for other sources.
+
+| Tool | Required string arguments | JSON result |
+| --- | --- | --- |
+| `bash` | `command` | `exit_code`, `stdout`, `stderr`, `truncated` |
+| `read_file` | `path` | `content`, `truncated` |
+| `write_file` | `path`, `content` | `bytes_written` |
+| `list_dir` | `path` | `entries` (names in filesystem order), `truncated` |
+
+The Rust worker executes `/bin/bash -c` or handles the file operation
+directly. File paths must be absolute under resolved grants. Use the
+resolved target of any configured symlink. A nonzero command exit is a
+normal result. File operation failures produce tool errors. Text output
+uses UTF-8 with replacement for invalid bytes. See [limits and permissions](security.md#built-in-tools).
 
 ### Host callbacks
 

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use r_runtime_model::ToolCall;
 #[cfg(target_os = "linux")]
 use r_runtime_protocol::NetworkPolicy;
-use r_runtime_protocol::PythonToolSpec;
+use r_runtime_protocol::{PythonToolSpec, SandboxPolicy};
 use r_runtime_tools::{ToolError, ToolExecutor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,11 +16,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod builtin;
+pub use builtin::BuiltinSource;
+
 const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
-const SECCOMP_FD: i32 = 198;
-const FIRST_BIND_FD: i32 = 200;
 const MAX_BOUND_ROOTS: usize = 128;
 
 #[derive(Clone, Debug)]
@@ -129,14 +130,11 @@ impl SandboxedPythonExecutor {
         call: ToolCall,
         cancellation: CancellationToken,
     ) -> Result<Value, SandboxError> {
-        use std::os::unix::process::CommandExt;
-
         if call.arguments.len() > MAX_ARGUMENT_BYTES {
             return Err(SandboxError::InvalidPolicy(
                 "tool arguments exceed 1 MiB".into(),
             ));
         }
-        let output_limit = tool.sandbox.output_limit_bytes;
         let input = WorkerRequest {
             protocol_version: 1,
             run_id: Uuid::new_v4().to_string(),
@@ -157,157 +155,15 @@ impl SandboxedPythonExecutor {
                 "tool request exceeds 1 MiB".into(),
             ));
         }
-        let bwrap = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return Err(SandboxError::Cancelled),
-            result = self.bwrap() => result?,
-        };
         let paths = resolve_paths(&self.config, &tool)?;
-        let mut bind_files = Vec::with_capacity(paths.mounts.len());
-        let mut bind_fds = Vec::with_capacity(paths.mounts.len());
-        for (root, _) in &paths.mounts {
-            let file = pin_directory(root)?;
-            bind_fds.push(std::os::fd::AsRawFd::as_raw_fd(&file));
-            bind_files.push(file);
-        }
-        let network = tool.sandbox.network;
-        let filter = seccomp_program(network).ok_or(SandboxError::SeccompUnavailable)?;
-        let filter_file = seccomp_file(&filter)?;
-        let filter_fd = std::os::fd::AsRawFd::as_raw_fd(&filter_file);
-        let mut command = Command::new(bwrap);
-        command.kill_on_drop(true);
-        command
-            .arg("--die-with-parent")
-            .arg("--new-session")
-            .arg("--unshare-user")
-            .arg("--unshare-pid")
-            .arg("--unshare-ipc");
-        if network != NetworkPolicy::Allow {
-            command.arg("--unshare-net");
-        }
-        command
-            .arg("--clearenv")
-            .arg("--ro-bind")
-            .arg("/usr")
-            .arg("/usr");
-        for system_path in ["/bin", "/sbin", "/lib", "/lib64"] {
-            if Path::new(system_path).exists() {
-                command.arg("--ro-bind").arg(system_path).arg(system_path);
-            }
-        }
-        command
-            .arg("--dir")
-            .arg("/etc")
-            .arg("--ro-bind-try")
-            .arg("/etc/ld.so.cache")
-            .arg("/etc/ld.so.cache")
-            .arg("--proc")
-            .arg("/proc")
-            .arg("--dev")
-            .arg("/dev")
-            .arg("--tmpfs")
-            .arg("/tmp")
-            .arg("--setenv")
-            .arg("HOME")
-            .arg("/tmp")
-            .arg("--setenv")
-            .arg("PATH")
-            .arg("/usr/bin:/bin")
-            .arg("--setenv")
-            .arg("PYTHONNOUSERSITE")
-            .arg("1")
-            .arg("--setenv")
-            .arg("PYTHONPATH")
-            .arg(paths.python_path.join(":"))
-            .arg("--seccomp")
-            .arg(SECCOMP_FD.to_string());
-
-        for (index, (root, writable)) in paths.mounts.iter().enumerate() {
-            let fd = FIRST_BIND_FD + index as i32;
-            command
-                .arg(if *writable {
-                    "--bind-fd"
-                } else {
-                    "--ro-bind-fd"
-                })
-                .arg(fd.to_string())
-                .arg(&root.path);
-        }
-        command
-            .arg("--chdir")
-            .arg(&paths.working_dir)
-            .arg("--")
-            .arg(&paths.python_executable)
-            .arg("-m")
-            .arg(&self.config.worker_module);
-
-        // Duplicate only the pinned root and seccomp descriptors across exec.
-        let bind_base = FIRST_BIND_FD;
-        unsafe {
-            command.as_std_mut().pre_exec(move || {
-                if libc::dup2(filter_fd, SECCOMP_FD) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                for (index, source_fd) in bind_fds.iter().enumerate() {
-                    let target_fd = bind_base + index as i32;
-                    if *source_fd != target_fd && libc::dup2(*source_fd, target_fd) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-
-        let spawn_started = std::time::Instant::now();
-        let mut child = command
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|_| SandboxError::BubblewrapUnavailable)?;
-        tracing::debug!(
-            duration_ms = spawn_started.elapsed().as_millis() as u64,
-            "bwrap spawned"
-        );
-        drop(filter_file);
-        drop(bind_files);
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| SandboxError::Setup("worker stdin was unavailable".into()))?;
-        // An early exit can close the pipe before the request is written.
-        let write_result = stdin.write_all(&input).await;
-        drop(stdin);
-
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| SandboxError::Setup("worker stdout was unavailable".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| SandboxError::Setup("worker stderr was unavailable".into()))?;
-        let stdout_task = tokio::spawn(read_limited(stdout, output_limit.min(MAX_RESULT_BYTES)));
-        let stderr_task = tokio::spawn(read_limited(stderr, MAX_STDERR_BYTES));
-
-        let status = tokio::select! {
-            _ = cancellation.cancelled() => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Err(SandboxError::Cancelled);
-            }
-            status = child.wait() => status.map_err(|_| SandboxError::Worker("failed waiting for worker".into()))?,
-        };
-        tracing::debug!(
-            duration_ms = spawn_started.elapsed().as_millis() as u64,
-            "sandbox worker round trip finished"
-        );
-        let (stdout_bytes, stdout_overflow) = stdout_task
-            .await
-            .map_err(|_| SandboxError::Worker("failed reading worker output".into()))??;
-        let (_stderr_bytes, stderr_overflow) = stderr_task
-            .await
-            .map_err(|_| SandboxError::Worker("failed reading worker diagnostics".into()))??;
+        let Output {
+            status,
+            stdout: (stdout_bytes, stdout_overflow),
+            stderr: (_, stderr_overflow),
+            write_result,
+        } = self
+            .run_sandbox(&tool.sandbox, &paths, Worker::Python, &input, cancellation)
+            .await?;
         if stdout_overflow || stderr_overflow {
             return Err(SandboxError::OutputLimit);
         }
@@ -338,6 +194,182 @@ impl SandboxedPythonExecutor {
                 Err(SandboxError::Worker(safe_worker_error(&error).into()))
             }
             _ => Err(SandboxError::InvalidResult),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_sandbox(
+        &self,
+        policy: &SandboxPolicy,
+        paths: &ResolvedPaths,
+        worker: Worker<'_>,
+        input: &[u8],
+        cancellation: CancellationToken,
+    ) -> Result<Output, SandboxError> {
+        let bwrap = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(SandboxError::Cancelled),
+            result = self.bwrap() => result?,
+        };
+        use std::os::fd::AsRawFd;
+
+        let network = policy.network;
+        let filter = seccomp_program(network).ok_or(SandboxError::SeccompUnavailable)?;
+        let mut files = vec![seccomp_file(&filter)?];
+        let mut command = Command::new(bwrap);
+        command.kill_on_drop(true).process_group(0);
+        command
+            .arg("--die-with-parent")
+            .arg("--new-session")
+            .arg("--unshare-user")
+            .arg("--unshare-pid")
+            .arg("--unshare-ipc");
+        if network != NetworkPolicy::Allow {
+            command.arg("--unshare-net");
+        }
+        command.arg("--clearenv");
+        let (binaries, libraries): (&[&str], &[&str]) = match worker {
+            Worker::Python => (&["/usr", "/bin", "/sbin"], &["/lib", "/lib64"]),
+            Worker::Builtin("bash") => (builtin::BINARIES, builtin::LIBRARIES),
+            Worker::Builtin(_) => (&[], builtin::LIBRARIES),
+        };
+        for system_path in binaries.iter().chain(libraries) {
+            if Path::new(system_path).exists() {
+                command.arg("--ro-bind").arg(system_path).arg(system_path);
+            }
+        }
+        command
+            .arg("--dir")
+            .arg("/etc")
+            .arg("--ro-bind-try")
+            .arg("/etc/ld.so.cache")
+            .arg("/etc/ld.so.cache")
+            .arg("--proc")
+            .arg("/proc")
+            .arg("--dev")
+            .arg("/dev")
+            .arg("--tmpfs")
+            .arg("/tmp")
+            .arg("--setenv")
+            .arg("HOME")
+            .arg("/tmp")
+            .arg("--setenv")
+            .arg("PATH")
+            .arg("/usr/bin:/bin")
+            .arg("--seccomp")
+            .arg(files[0].as_raw_fd().to_string());
+
+        for (root, writable) in &paths.mounts {
+            let file = pin_directory(root)?;
+            command
+                .arg(if *writable {
+                    "--bind-fd"
+                } else {
+                    "--ro-bind-fd"
+                })
+                .arg(file.as_raw_fd().to_string())
+                .arg(&root.path);
+            files.push(file);
+        }
+        command.arg("--chdir").arg(&paths.working_dir);
+        match worker {
+            Worker::Python => {
+                command
+                    .args([
+                        "--setenv",
+                        "PYTHONNOUSERSITE",
+                        "1",
+                        "--setenv",
+                        "PYTHONPATH",
+                    ])
+                    .arg(paths.python_path.join(":"))
+                    .arg("--")
+                    .arg(&paths.python_executable)
+                    .arg("-m")
+                    .arg(&self.config.worker_module);
+            }
+            Worker::Builtin(name) => files.push(builtin::configure(&mut command, name, policy)?),
+        }
+
+        // Only the child inherits these pinned descriptors. Keep them alive until spawn.
+        unsafe {
+            command.pre_exec(move || {
+                for file in &files {
+                    if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        let spawn_started = std::time::Instant::now();
+        let child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|_| SandboxError::BubblewrapUnavailable)?;
+        tracing::debug!(
+            duration_ms = spawn_started.elapsed().as_millis() as u64,
+            "bwrap spawned"
+        );
+        drop(command);
+        let mut group = ProcessGroup(child);
+        let child = &mut group.0;
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let limit = policy.output_limit_bytes.min(MAX_RESULT_BYTES);
+        let (write_result, stdout, stderr, status) = tokio::select! {
+            _ = cancellation.cancelled() => return Err(SandboxError::Cancelled),
+            result = async {
+                tokio::join!(
+                    async move { stdin.write_all(input).await },
+                    read_limited(stdout, limit),
+                    read_limited(stderr, MAX_STDERR_BYTES + usize::from(matches!(worker, Worker::Builtin(_)))),
+                    child.wait(),
+                )
+            } => result,
+        };
+        tracing::debug!(
+            duration_ms = spawn_started.elapsed().as_millis() as u64,
+            "sandbox worker round trip finished"
+        );
+        Ok(Output {
+            status: status.map_err(|_| SandboxError::Worker("failed waiting for worker".into()))?,
+            stdout: stdout?,
+            stderr: stderr?,
+            write_result,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum Worker<'a> {
+    Python,
+    Builtin(&'a str),
+}
+
+#[cfg(target_os = "linux")]
+struct Output {
+    status: std::process::ExitStatus,
+    stdout: (Vec<u8>, bool),
+    stderr: (Vec<u8>, bool),
+    write_result: std::io::Result<()>,
+}
+
+#[cfg(target_os = "linux")]
+struct ProcessGroup(tokio::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // Scheduler timeout drops the future. The PID namespace also covers new sessions.
+        if let Some(pid) = self.0.id() {
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
         }
     }
 }
@@ -377,30 +409,7 @@ impl ToolExecutor for SandboxedPythonExecutor {
             return self
                 .execute_linux(tool.clone(), call, cancellation)
                 .await
-                .map_err(|err| match err {
-                    SandboxError::Cancelled => ToolError::Cancelled(tool.name),
-                    SandboxError::BubblewrapUnavailable
-                    | SandboxError::BubblewrapTooOld
-                    | SandboxError::SandboxUnavailable
-                    | SandboxError::SeccompUnavailable
-                    | SandboxError::Setup(_)
-                    | SandboxError::WorkerFailedToStart(_) => ToolError::WorkerFailedToStart {
-                        tool: tool.name,
-                        message: err.to_string(),
-                    },
-                    SandboxError::OutputLimit => ToolError::Execution {
-                        tool: tool.name,
-                        message: "tool output exceeded its limit".into(),
-                    },
-                    SandboxError::Worker(message) => ToolError::Execution {
-                        tool: tool.name,
-                        message,
-                    },
-                    other => ToolError::Execution {
-                        tool: tool.name,
-                        message: other.to_string(),
-                    },
-                });
+                .map_err(|err| tool_error(tool.name, err));
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -410,6 +419,33 @@ impl ToolExecutor for SandboxedPythonExecutor {
                 message: SandboxError::UnsupportedPlatform.to_string(),
             })
         }
+    }
+}
+
+fn tool_error(name: String, err: SandboxError) -> ToolError {
+    match err {
+        SandboxError::Cancelled => ToolError::Cancelled(name),
+        SandboxError::BubblewrapUnavailable
+        | SandboxError::BubblewrapTooOld
+        | SandboxError::SandboxUnavailable
+        | SandboxError::SeccompUnavailable
+        | SandboxError::Setup(_)
+        | SandboxError::WorkerFailedToStart(_) => ToolError::WorkerFailedToStart {
+            tool: name,
+            message: err.to_string(),
+        },
+        SandboxError::OutputLimit => ToolError::Execution {
+            tool: name,
+            message: "tool output exceeded its limit".into(),
+        },
+        SandboxError::Worker(message) => ToolError::Execution {
+            tool: name,
+            message,
+        },
+        other => ToolError::Execution {
+            tool: name,
+            message: other.to_string(),
+        },
     }
 }
 
@@ -475,8 +511,19 @@ fn resolve_paths(
             "Python tool import_roots must be explicitly configured".into(),
         ));
     }
-    let read_roots = canonical_string_roots(&tool.sandbox.read_roots, "read")?;
-    let write_roots = canonical_string_roots(&tool.sandbox.write_roots, "write")?;
+    let mut paths = resolve_mounts(&tool.sandbox, &runtime_roots, &import_roots)?;
+    paths.python_executable = python_executable;
+    Ok(paths)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_mounts(
+    policy: &SandboxPolicy,
+    runtime_roots: &[CanonicalRoot],
+    import_roots: &[CanonicalRoot],
+) -> Result<ResolvedPaths, SandboxError> {
+    let read_roots = canonical_string_roots(&policy.read_roots, "read")?;
+    let write_roots = canonical_string_roots(&policy.write_roots, "write")?;
     if runtime_roots.len() + import_roots.len() + read_roots.len() + write_roots.len()
         > MAX_BOUND_ROOTS
     {
@@ -530,7 +577,7 @@ fn resolve_paths(
     }
     python_path.dedup();
     Ok(ResolvedPaths {
-        python_executable,
+        python_executable: PathBuf::new(),
         mounts,
         working_dir,
         python_path,
@@ -814,12 +861,13 @@ mod tests {
     use r_runtime_protocol::SandboxPolicy;
     use std::process::Command as StdCommand;
 
+    mod builtins;
     mod security;
 
     fn worker_tree(direct: usize) -> Vec<String> {
         use std::fs;
         // This current-thread runtime owns only our bwrap children. Track host PIDs
-        // through their namespace helpers down to the Python workers.
+        // through their namespace helpers down to the workers.
         let children = fs::read_to_string("/proc/thread-self/children").unwrap();
         let mut pids: Vec<_> = children.split_whitespace().map(str::to_owned).collect();
         assert_eq!(pids.len(), direct);

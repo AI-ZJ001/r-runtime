@@ -139,9 +139,18 @@ def read_text(path):
         1,
     )
     .unwrap();
+    assert_interrupted(scheduler, call(), output.path(), cancel).await;
+}
+
+pub(super) async fn assert_interrupted(
+    scheduler: ToolScheduler,
+    call: ToolCall,
+    output: &Path,
+    cancel: bool,
+) {
     let token = CancellationToken::new();
-    let mut batch = std::pin::pin!(scheduler.execute_batch(vec![call()], token.clone()));
-    let ready = output.path().join("ready");
+    let mut batch = std::pin::pin!(scheduler.execute_batch(vec![call], token.clone()));
+    let ready = output.join("ready");
     tokio::select! {
         result = &mut batch => panic!("batch ended before grandchild readiness: {result:?}"),
         _ = async {

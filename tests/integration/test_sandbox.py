@@ -113,13 +113,16 @@ asyncio.run(main())
 import asyncio
 import json
 from pathlib import Path
+import shlex
 import sys
-from r_runtime import ModelEvent, PythonTool, Runtime
+from r_runtime import ModelEvent, PythonTool, Runtime, SandboxPolicy
 
 class LocalModel:
     async def stream(self, request):
         if request.messages[-1]["role"] == "user":
-            yield ModelEvent.tool_call("call", "test_tool", "{}")
+            name = request.tools[0]["name"]
+            args = {"command": "touch " + shlex.quote(sys.argv[1] + "/executed")} if name == "bash" else {}
+            yield ModelEvent.tool_call("call", name, json.dumps(args))
         else:
             yield ModelEvent.text_delta(request.messages[-1]["content"])
         yield ModelEvent.completed()
@@ -130,14 +133,18 @@ async def main():
         name="test_tool", description="Test", import_path="sample:run",
         import_roots=(root,), input_schema={"type": "object"},
     )
-    runtime = Runtime(model=LocalModel(), tools=[tool])
-    events = [event async for event in runtime.stream("test")]
-    assert events[-1].type == "run_completed", events
-    assert "private-canary" not in repr(events), events
-    error = json.loads(events[-1].data["text"])["error"]
-    assert error["code"] == "worker_failed_to_start", error
-    assert "Install" in error["message"] and "bwrap" in error["message"], error
-    assert not Path(root, "executed").exists()
+    for runtime in (
+        Runtime(model=LocalModel(), tools=[tool]),
+        Runtime(model=LocalModel(), builtin_tools=("bash",),
+                builtin_sandbox=SandboxPolicy(write_roots=(root,))),
+    ):
+        events = [event async for event in runtime.stream("test")]
+        assert events[-1].type == "run_completed", events
+        assert "private-canary" not in repr(events), events
+        error = json.loads(events[-1].data["text"])["error"]
+        assert error["code"] == "worker_failed_to_start", error
+        assert "Install" in error["message"] and "bwrap" in error["message"], error
+        assert not Path(root, "executed").exists()
 
 asyncio.run(main())
 """, root], check=True, timeout=15)

@@ -65,14 +65,16 @@ Seven Rust crates (workspace members) plus one Python package:
 - **`crates/model`** — `ModelProvider` trait + the native `DeepSeekProvider` (SSE streaming,
   `ModelEvent`). `MockModelProvider` exists for tests. This is the extension point for adding
   another native (non-DeepSeek) provider without leaking provider-specific types into `core`.
-- **`crates/tools`** — `ToolSource`/`ToolCatalog` (Python worker, MCP, HostTool sources) and
+- **`crates/tools`** — `ToolSource`/`ToolCatalog` (Python worker, built-ins, MCP, HostTool sources) and
   `ToolScheduler` with per-turn catalog snapshots, ordering, concurrency, timeout and cancellation.
 - **`crates/mcp`** — MCP client over stdio and Streamable HTTP: initialize/capabilities,
   `tools/list` pagination/cache, `tools/call`, `tools/list_changed`, timeouts, cancellation and
   reconnect. MCP servers are trusted and run unsandboxed by default (see `docs/security.md`).
-- **`crates/sandbox`** — `SandboxedPythonExecutor`, the only `ToolExecutor` impl that matters in
-  production. Builds the `bwrap` invocation (FD-based read-only/write mounts, resource limits via
-  `setrlimit`) and drives `python/r_runtime/_worker.py` as a one-shot subprocess per tool call.
+- **`crates/sandbox`** — `SandboxedPythonExecutor` and opt-in `BuiltinSource` share a one-shot
+  `bwrap` launcher with pinned mounts, seccomp, process group cleanup and bounded pipes.
+  Python tools use `python/r_runtime/_worker.py`. `build.rs` compiles the standalone Rust
+  `worker.rs` embedded for `builtin_tools` (bash, read_file, write_file, list_dir). These use
+  `builtin_sandbox` and omit Python roots. Both workers set resource limits in the sandbox.
   `python_roots` here must cover the interpreter's *entire* install tree, not just
   `sysconfig.get_paths()`'s four dirs — a uv/pyenv/conda interpreter keeps `libpythonX.Y.so`
   outside those four dirs, and missing it crashes the worker with an unhelpful
@@ -88,7 +90,7 @@ Seven Rust crates (workspace members) plus one Python package:
   `RuntimeEvent`, `RunResult`, and the error types. `_worker.py` and `_bridge.py` are private
   (leading underscore) and must never be imported by user code or treated as stable API.
 
-Data flow for one tool call: `AgentRuntime` (core) → `ToolScheduler` (tools) →
+Data flow for one Python tool call: `AgentRuntime` (core) → `ToolScheduler` (tools) →
 `SandboxedPythonExecutor` (sandbox) spawns `bwrap` → `_worker.py` imports the tool function by
 `"module:attr"` path, calls it once, writes one JSON response line, exits. No process reuse
 across calls — each call is a fresh sandbox, which is the whole security model; don't propose
