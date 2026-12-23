@@ -1,6 +1,8 @@
 # r-runtime
 
-[中文架构与能力概览](docs/overview.zh-CN.md) · [API guide](docs/architecture.md) · [Security](docs/security.md)
+[中文架构与能力概览](docs/overview.zh-CN.md) · [API guide](docs/architecture.md) · [Security](docs/security.md) · [License (MIT)](LICENSE)
+
+> **Status (`0.1.0`)**: Early release. Sandboxed execution is currently implemented and verified **on Linux only** (using `bubblewrap`, namespaces and seccomp). macOS currently provides SBPL profile generation only (not wired to `sandbox-exec`), and Windows is a fail-closed stub (`UnsupportedPlatform`). Model-only runs, MCP servers, host searches and trusted host callbacks work without `bubblewrap`. For strongly isolated multi-tenant execution of untrusted code, prefer a VM or container boundary.
 
 Write an agent in Python and give it ordinary typed functions as tools.
 `Runtime` calls the model, runs the tools it requests and sends their results
